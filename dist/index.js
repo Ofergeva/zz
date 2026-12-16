@@ -155,7 +155,7 @@ class ModuleGraph {
         const { opts } = this;
         if (kind === "entry")
             return opts.entryOut;
-        if (opts.target === "browser" && opts.outDir) {
+        if (opts.outDir) {
             if (kind === "std")
                 return path.join(opts.outDir, "__std", path.basename(zzPath, ".zz") + ".js");
             return this.browserPathFor(zzPath.replace(/\.zz$/, ".js"));
@@ -165,7 +165,7 @@ class ModuleGraph {
         }
         return zzPath.replace(/\.zz$/, ".js");
     }
-    // Browser target: files under the entry's directory keep their relative layout; others go to _lib/
+    // --outdir: files under the entry's directory keep their relative layout; others go to _lib/
     browserPathFor(file) {
         const entryDir = path.dirname(this.opts.entryZz);
         const rel = path.relative(entryDir, file);
@@ -296,7 +296,7 @@ class ModuleGraph {
             return null;
         }
         // 3. Generate
-        const spawnTarget = opts.target === "browser" && opts.outDir ? path.join(opts.outDir, "__std", "spawn.js") : path.join(opts.stdLibDir, "spawn.js");
+        const spawnTarget = opts.outDir ? path.join(opts.outDir, "__std", "spawn.js") : path.join(opts.stdLibDir, "spawn.js");
         const codeGen = new CodeGenerator({
             sourceDir: dir,
             outputDir: path.dirname(record.outPath),
@@ -307,7 +307,7 @@ class ModuleGraph {
                 if (child)
                     return this.relSpecifier(record.outPath, child.outPath);
                 const jsFile = unsafeJs.get(stmt.source);
-                if (jsFile && opts.target === "browser" && opts.outDir) {
+                if (jsFile && opts.outDir) {
                     const dest = this.browserPathFor(jsFile);
                     this.copies.set(jsFile, dest);
                     return this.relSpecifier(record.outPath, dest);
@@ -315,11 +315,13 @@ class ModuleGraph {
                 return undefined;
             },
             importedSync: (stmt) => (stmt.isUnsafe ? undefined : bySource.get(stmt.source)?.sync),
+            lineMarkers: opts.lineMarkers,
+            sourceFile: zzPath,
         });
         record.js = codeGen.generate(ast);
         record.sync = codeGen.getSyncExports(ast);
         record.info = extractExportedTypes(ast);
-        if (codeGen.usesSpawn() && opts.target === "browser" && opts.outDir) {
+        if (codeGen.usesSpawn() && opts.outDir) {
             this.copies.set(path.join(opts.stdLibDir, "spawn.js"), spawnTarget);
         }
         this.modules.set(zzPath, record);
@@ -375,8 +377,10 @@ async function main() {
         console.log("  --stdout   Print compiled JS to stdout (instead of file)");
         console.log("  --ast      Print the AST (for debugging)");
         console.log("  --outdir   Write the program and all its modules under DIR");
-        console.log("  --target   node (default) or browser: with --outdir, std goes to DIR/__std,");
-        console.log("             modules outside the entry's folder to DIR/_lib, and JS imports are copied");
+        console.log("             (std goes to DIR/__std, modules outside the entry's folder to DIR/_lib,");
+        console.log("             imported .js files are copied)");
+        console.log("  --target   node (default) or browser (rejects Node-only std modules; needs --outdir)");
+        console.log("  --line-markers  Tag generated statements with /*zz:LINE*/ (maps JS lines back to .zz)");
         console.log("  --repl     Start interactive REPL");
         console.log("");
         console.log("By default, compiles to ./compiled/<filename>.js");
@@ -390,6 +394,7 @@ async function main() {
     const explicitOutput = outputIndex !== -1 ? args[outputIndex + 1] : null;
     const outdirIndex = args.indexOf("--outdir");
     const outDir = outdirIndex !== -1 ? path.resolve(args[outdirIndex + 1]) : undefined;
+    const lineMarkers = args.includes("--line-markers");
     const targetIndex = args.indexOf("--target");
     const target = targetIndex !== -1 ? args[targetIndex + 1] : "node";
     if (target !== "node" && target !== "browser") {
@@ -455,6 +460,7 @@ async function main() {
             entryOut,
             target,
             outDir,
+            lineMarkers,
         });
         if (errors.length > 0) {
             console.error("Compilation errors:");

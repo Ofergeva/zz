@@ -20,6 +20,7 @@ node dist/index.js <file.zz> --run    # Compile and execute
 node dist/index.js <file.zz> --stdout # Output to console
 node dist/index.js <file.zz> --ast    # Debug: show tokens and AST
 node dist/index.js <file.zz> --outdir DIR [--target browser]  # Program + all modules under DIR
+node dist/index.js <file.zz> --line-markers  # /*zz:LINE*/ per statement + `// zz-source:` header (used by the Zest test runner)
 node dist/index.js --repl             # Start interactive REPL
 ```
 
@@ -200,6 +201,7 @@ Generated as JavaScript classes.
 
 - Fields can be any type, including `Todo[]`, `J[]`, `Stack<i>[]`, maps, functions and generic structs
 - `obj.with(field = value)` → copy with fields replaced (`__zz.with`, keeps the class). Inside a method, bare `with(...)` copies `this`
+- Inside a method, `other()` calls the same instance's method `other` (`this.other()`), taking precedence over a top-level function of that name (`selfMethodFor` in the typechecker, `selfMethod` annotation)
 - Field names are rewritten to `this.field` in method bodies by regex (`replaceFieldsWithThis`); object keys that collide with field names are emitted quoted to survive it
 
 ### J Objects (JSON-like)
@@ -559,7 +561,8 @@ i#fact5 = ${factorial(5)}        // → const fact5 = 120;
 - **Auto-compilation**: Every imported .zz module is compiled and type-checked, transitively (`ModuleGraph` in index.ts); a .js is rewritten only when its content changes. Import cycles are errors.
 - **Visible types**: structs/enums of imported modules are registered by original name even when not imported, so values crossing module boundaries typecheck. Imported structs carry their methods and trait implementations.
 - **Bare specifiers** in unsafe imports (`"lodash"`, `"node:fs"`) are left unchanged.
-- **Browser target**: `--outdir DIR --target browser` → entry-relative layout, std in `DIR/__std`, modules outside the entry folder in `DIR/_lib`, unsafe relative `.js` imports copied; Node-only std (fs, os, path, proc, server) is an error.
+- **`--outdir DIR`**: entry-relative layout, std in `DIR/__std`, modules outside the entry folder in `DIR/_lib`, unsafe relative `.js` imports copied — nothing is written next to sources. `--target browser` additionally rejects Node-only std (fs, os, path, proc, server).
+- **Generic inference and `{...}` literals**: type parameters are inferred from the other arguments first; a `{...}` argument then takes the inferred map type (`eq(counts, { a: 1 })`).
 - Functions exported inside raw `$js{}` blocks fall back to placeholder types (untyped)
 - **Unsafe imports** (`<-!`): No type checking — all bindings get placeholder types
 - **Unquoted prefixes**: Only `std/` and `pkg/` are valid unquoted import prefixes. Other unquoted paths produce a compile error.

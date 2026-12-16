@@ -60,6 +60,7 @@ export declare class TypeChecker {
     private applyExpectedType;
     private static MAP_METHODS;
     private checkMapMethod;
+    private selfMethodFor;
     private applyExpectedTypeAfterCheck;
     private checkStructWith;
     private methodDispatch;

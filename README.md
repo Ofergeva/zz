@@ -120,12 +120,16 @@ node dist/index.js yourfile.zz --stdout
 # Compile to specific output file
 node dist/index.js yourfile.zz --output path/to/output.js
 
-# Write the program and every module it imports under a folder
+# Write the program and every module it imports under a folder: std goes to
+# build/__std, modules outside the entry's folder to build/_lib, imported .js files are copied
 node dist/index.js yourfile.zz --outdir build
 
-# Same, for the browser: std goes to build/__std, modules outside the entry's
-# folder to build/_lib, imported .js files are copied; Node-only std modules are rejected
+# Same, for the browser: Node-only std modules (fs, os, path, proc, server) are rejected
 node dist/index.js yourfile.zz --outdir build --target browser
+
+# Tag each generated statement with /*zz:LINE*/ and start each file with
+# `// zz-source: <file.zz>`, so tools (e.g. test runners) can map JS lines back to .zz
+node dist/index.js yourfile.zz --line-markers
 
 # Show AST for debugging
 node dist/index.js yourfile.zz --ast
@@ -1033,6 +1037,8 @@ print(mapAll([1, 2, 3], label))     // ["#1", "#2", "#3"]
 ```
 
 Struct fields can hold functions (`Z(s)#onPress`), called like methods: `button.onPress("x")`.
+Inside a method, other methods of the same struct are called without a receiver (`subtotal()`),
+just like fields are read without one.
 Functions can be called before they're declared.
 
 ### Immutable Updates and Values

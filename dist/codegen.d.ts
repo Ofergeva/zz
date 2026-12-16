@@ -6,6 +6,8 @@ export interface CodeGenOptions {
     resolveImport?: (stmt: ImportStatement) => string | undefined;
     spawnImport?: string;
     importedSync?: (stmt: ImportStatement) => Set<string> | undefined;
+    lineMarkers?: boolean;
+    sourceFile?: string;
 }
 export declare class CodeGenerator {
     private functionParams;
@@ -32,6 +34,8 @@ export declare class CodeGenerator {
     private finishCallable;
     private generateOnce;
     private generateStatement;
+    private marked;
+    private generateStatementCode;
     private generateEnumDeclaration;
     private generateStructDeclaration;
     private generateStructMethod;

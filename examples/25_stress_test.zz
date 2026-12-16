@@ -748,6 +748,8 @@ S Counter
   i[]#history
 
   Counter Z bumped(i#by) with(count = count + by, history = history + [by]) ;
+  i Z total() count + history.len() ;
+  s Z summary() s"{name}: {total()}" ;   // calls a sibling method without a receiver
 ;
 
 Counter Z applyMsg(Counter#c StressMsg#msg)
@@ -768,6 +770,7 @@ Counter Z applyAll(Counter#start StressMsg[]#msgs Counter Z(Counter, StressMsg)#
 // applyAll is declared above, lookup() below: hoisting lets either order work
 Counter#counted = applyAll(Counter("a", 0, []), [StressMsg.Bump(2), StressMsg.Bump(-1), StressMsg.Rename("b"), StressMsg.Bump(5)], applyMsg)
 print(s"Counter: {counted.name} {counted.count} {counted.history.len()}")
+print(s"Summary: {counted.summary()}")
 print(s"Lookup: {lookup(5)} {lookup(50)}")
 
 Maybe<s> Z findName({i: s}#names i#key)

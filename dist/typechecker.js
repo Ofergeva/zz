@@ -180,6 +180,9 @@ export class TypeChecker {
             else if (existing === "int" && arg === "float") {
                 bindings.set(param.name, "float");
             }
+            else if (isArrayType(existing) && existing.isEmpty && isArrayType(arg) && !arg.isEmpty) {
+                bindings.set(param.name, arg); // eq([], todos): T is Todo[], not "empty array"
+            }
             return;
         }
         if (isArrayType(param) && isArrayType(arg)) {
@@ -1268,6 +1271,15 @@ export class TypeChecker {
             }
         }
     }
+    // The current struct's own method `name`, when checking a method body
+    selfMethodFor(name) {
+        if (!this.currentStructName)
+            return undefined;
+        const fnVar = this.variables.get(name);
+        if (fnVar && isFunctionType(fnVar.dataType))
+            return undefined; // a function-typed field/param of that name
+        return this.structs.get(this.currentStructName)?.methods.get(name);
+    }
     // For arguments that were checked before their expected type was known (method calls)
     applyExpectedTypeAfterCheck(expr, expected, line) {
         const before = expr.type === "JLiteral" && !!expr.mapType;
@@ -1361,12 +1373,24 @@ export class TypeChecker {
     }
     // Bind a generic function's type parameters from the argument types of a call
     inferCallBindings(funcInfo, call, bindings, conflicts) {
-        call.arguments.forEach((arg, i) => {
-            const param = arg.name ? funcInfo.parameters.find((p) => p.name === arg.name) : funcInfo.parameters[i];
-            if (!param)
-                return;
-            this.unifyTypes(param.dataType, this.inferExpressionType(arg.value), bindings, conflicts);
-        });
+        // { ... } literals are J or a map depending on the expected type: infer from the other
+        // arguments first, so eq(counts, { a: 1 }) makes T the map type and not J
+        const isObjectLiteral = (e) => e.type === "JLiteral";
+        for (const literalPass of [false, true]) {
+            call.arguments.forEach((arg, i) => {
+                if (isObjectLiteral(arg.value) !== literalPass)
+                    return;
+                const param = arg.name ? funcInfo.parameters.find((p) => p.name === arg.name) : funcInfo.parameters[i];
+                if (!param)
+                    return;
+                if (literalPass) {
+                    const bound = this.substituteTypeParams(param.dataType, bindings, true);
+                    if (isMapType(bound))
+                        return; // the literal will be checked as this map
+                }
+                this.unifyTypes(param.dataType, this.inferExpressionType(arg.value), bindings, conflicts);
+            });
+        }
     }
     // Check a call through a function value (variable or struct field of function type)
     checkFunctionValueCall(name, fnType, args, line) {
@@ -1430,6 +1454,29 @@ export class TypeChecker {
         if (fnVar && !this.functions.has(call.name)) {
             // Calling an untyped value (e.g. an unsafe import): codegen must await
             call.viaValue = true;
+        }
+        // Inside a struct method, a bare call to one of the struct's own methods means this instance's
+        // method (implicit self, like field names). It takes precedence over a top-level function.
+        const selfMethod = this.selfMethodFor(call.name);
+        if (selfMethod) {
+            call.selfMethod = this.currentStructName;
+            if (call.arguments.some((a) => a.name)) {
+                this.pushError(`Named arguments aren't supported when calling method '${call.name}'`, line);
+            }
+            if (call.arguments.length !== selfMethod.parameters.length) {
+                this.pushError(`Method '${call.name}' expects ${selfMethod.parameters.length} argument(s), got ${call.arguments.length}`, line);
+            }
+            call.arguments.forEach((arg, i) => {
+                const param = selfMethod.parameters[i];
+                if (param)
+                    this.applyExpectedType(arg.value, param.dataType, line);
+                this.checkExpression(arg.value, line);
+                const argType = this.inferExpressionType(arg.value);
+                if (param && argType && !this.typesCompatible(argType, param.dataType)) {
+                    this.pushError(`Type mismatch: argument ${i + 1} to method '${call.name}' should be ${this.typeToString(param.dataType)}, got ${this.typeToString(argType)}`, line);
+                }
+            });
+            return;
         }
         const funcInfo = this.functions.get(call.name);
         // Inside a struct method, a bare with(field = value) copies the current instance (implicit self)
@@ -2497,6 +2544,10 @@ export class TypeChecker {
             case "CastExpression":
                 return expr.targetType;
             case "FunctionCall": {
+                const selfMethod = this.selfMethodFor(expr.name);
+                if (selfMethod) {
+                    return selfMethod.returnType === "void" ? null : selfMethod.returnType;
+                }
                 if (expr.selfWith && this.currentStructName) {
                     return { kind: "struct", name: this.currentStructName };
                 }

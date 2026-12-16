@@ -157,9 +157,22 @@ export class CodeGenerator {
             }
             output = spawnImport + "\n" + output;
         }
+        if (this.options?.lineMarkers && this.options.sourceFile) {
+            output = `// zz-source: ${this.options.sourceFile}\n` + output;
+        }
         return output;
     }
     generateStatement(statement) {
+        const code = this.generateStatementCode(statement);
+        return this.marked(statement.line, code);
+    }
+    // /*zz:LINE*/ prefix when line markers are on (skipped for empty output and declarations of types)
+    marked(line, code) {
+        if (!this.options?.lineMarkers || !line || code === "")
+            return code;
+        return `/*zz:${line}*/ ${code}`;
+    }
+    generateStatementCode(statement) {
         switch (statement.type) {
             case "VariableDeclaration":
                 return this.generateVariableDeclaration(statement);
@@ -267,7 +280,7 @@ ${methods}
         if (method.returnExpression) {
             const returnExpr = this.generateExpression(method.returnExpression);
             const withThis = this.replaceFieldsWithThis(returnExpr, structDecl);
-            bodyLines.push("    return " + withThis + ";");
+            bodyLines.push("    " + this.marked(method.returnExpression.line, "return " + withThis + ";"));
         }
         // Clear struct field context
         this.currentStructFields.clear();
@@ -459,7 +472,7 @@ ${methods}
         });
         // Add return statement if there's a final return expression
         if (decl.returnExpression) {
-            bodyLines.push("  return " + this.generateExpression(decl.returnExpression) + ";");
+            bodyLines.push("  " + this.marked(decl.returnExpression.line, "return " + this.generateExpression(decl.returnExpression) + ";"));
         }
         this.bodyFrames.pop();
         const body = bodyLines.join("\n");
@@ -572,6 +585,12 @@ ${methods}
                     // with(field = value) inside a struct method: copy of `this`
                     this.helpers.add("with");
                     return `__zz.with(this, { ${this.objectFields(expr.arguments.map((a) => ({ name: a.name, value: a.value })))} })`;
+                }
+                const selfStruct = expr.selfMethod;
+                if (selfStruct) {
+                    // Sibling method called without a receiver inside a struct method: this.method(...)
+                    const call = `this.${expr.name}(${expr.arguments.map((a) => this.generateExpression(a.value)).join(", ")})`;
+                    return this.isSyncCallable(`${selfStruct}.${expr.name}`) ? call : `await ${call}`;
                 }
                 const code = this.generateFunctionCallCode(expr);
                 // Calls through function values always await: the callee may be async
@@ -968,7 +987,7 @@ ${methods}
             }
             // Generate result expression if present
             if (arm.resultExpression) {
-                lines.push(`    return ${this.generateExpression(arm.resultExpression)};`);
+                lines.push(`    ${this.marked(arm.resultExpression.line, `return ${this.generateExpression(arm.resultExpression)};`)}`);
             }
             lines.push(`  }`);
         }

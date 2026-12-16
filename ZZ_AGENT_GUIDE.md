@@ -17,7 +17,7 @@ These cause compile errors if violated. Read before writing any ZZ code.
 9. **Fixed-size arrays cannot push/pop** — `i[5]#arr` has no `.push()` or `.pop()`.
 10. **Division always returns float** — `10 / 3` is `3.333...`, use `i(10 / 3)` for integer division.
 11. **Logical operators require boolean operands** — `!count` is illegal. Write `!(count > 0)`.
-12. **Struct fields accessible directly in methods** — no `this.` or `self.` prefix. Inside a method, `with(field = value)` returns an updated copy of the instance.
+12. **Struct fields and methods accessible directly in methods** — no `this.` or `self.` prefix: `count` reads a field, `subtotal()` calls another method of the same instance. Inside a method, `with(field = value)` returns an updated copy of the instance.
 13. **Last expression in a function is the return value** — no `return` keyword.
 14. **All calls block** — a function compiles to a plain JS function, or to `async` only when it has to await (I/O, `$js` that awaits, calls through function values). You never write `await`.
 15. **String interpolation requires `s` prefix** — `s"Hello, {name}!"` not `"Hello, {name}!"`.
@@ -275,7 +275,9 @@ print(p.toString())               // method call
 q.x = 99                          // field assignment (mutable only)
 ```
 
-Fields accessible directly in methods (implicit self). Structs compile to JS classes.
+Fields and other methods are accessible directly in methods (implicit self): inside a method,
+`manhattan()` calls this instance's `manhattan`, and takes precedence over a top-level function
+of the same name. Structs compile to JS classes.
 Fields can be any type: arrays of structs (`Todo[]#todos`), enums, `J`, maps, functions, generic structs.
 
 ### Immutable Updates: `.with()`
@@ -974,10 +976,12 @@ node dist/index.js file.zz            # compile to compiled/file.js
 node dist/index.js file.zz --run      # compile and execute
 node dist/index.js file.zz --stdout   # output JS to console
 node dist/index.js --repl             # interactive REPL
-node dist/index.js app.zz --outdir build --target browser
+node dist/index.js app.zz --outdir build
                                       # app + every imported module under build/:
                                       # std -> build/__std, modules outside the app's
                                       # folder -> build/_lib, imported .js files copied
+node dist/index.js app.zz --outdir build --target browser   # same, for the browser
+node dist/index.js app.zz --line-markers                    # tag JS statements /*zz:LINE*/
 ```
 
 `--target browser` rejects Node-only std modules (fs, os, path, proc, server).
