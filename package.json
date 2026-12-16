@@ -9,7 +9,7 @@
   "type": "module",
   "scripts": {
     "build": "tsc",
-    "build:std": "for f in std/*.zz; do node dist/index.js \"$f\" --stdout > \"std/$(basename \"$f\" .zz).js\"; done",
+    "build:std": "for f in std/*.zz; do [ \"$f\" = std/spawn.zz ] && continue; node dist/index.js \"$f\" --stdout > \"std/$(basename \"$f\" .zz).js\" || exit 1; done",
     "build:all": "npm run build && npm run build:std",
     "start": "node dist/index.js",
     "dev": "tsc && node dist/index.js"

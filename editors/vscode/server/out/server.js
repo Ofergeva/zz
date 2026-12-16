@@ -467,9 +467,19 @@ function typeToString(type) {
         case 'tuple':
             return `t${type.elementType?.[0] || 'i'}${type.length || 'N'}`;
         case 'struct':
-            return type.name;
         case 'enum':
+            return type.typeArguments?.length
+                ? `${type.name}<${type.typeArguments.map(typeToString).join(', ')}>`
+                : type.name;
+        case 'typeParameter':
+        case 'trait':
             return type.name;
+        case 'function': {
+            const ret = type.returnType === 'void' ? '' : `${typeToString(type.returnType)} `;
+            return `${ret}Z(${type.params.map(typeToString).join(', ')})`;
+        }
+        case 'map':
+            return `{${typeToString(type.keyType)}: ${typeToString(type.valueType)}}`;
         case 'j':
             return 'J';
         default:

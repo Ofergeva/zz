@@ -1,11 +1,11 @@
 // AST Node Types for ZZ Language
 
 export type PrimitiveType = "string" | "int" | "float" | "bool";
-export type DataType = PrimitiveType | ArrayType | TupleType | EnumType | StructType | JType | TypeParameterType | TraitType;
+export type DataType = PrimitiveType | ArrayType | TupleType | EnumType | StructType | JType | TypeParameterType | TraitType | FunctionType | MapType;
 export type Mutability = "immutable" | "mutable";
 
 // Element types allowed in arrays (primitives + complex types)
-export type ArrayElementType = PrimitiveType | StructType | EnumType | JType | TupleType | TypeParameterType | TraitType | ArrayType;
+export type ArrayElementType = PrimitiveType | StructType | EnumType | JType | TupleType | TypeParameterType | TraitType | ArrayType | FunctionType | MapType;
 
 // Array type: element type + optional fixed size
 export interface ArrayType {
@@ -22,10 +22,25 @@ export interface TupleType {
 	length?: number; // Optional length (e.g., ti5 has 5, tiN has undefined)
 }
 
-// Enum type: named set of variants
+// Enum type: named set of variants (variants may carry payloads; enums may be generic)
 export interface EnumType {
 	kind: "enum";
 	name: string;
+	typeArguments?: DataType[]; // For generic enums: Option<i>
+}
+
+// Function type: R Z(A, B) — a reference to a named function
+export interface FunctionType {
+	kind: "function";
+	params: DataType[];
+	returnType: DataType | "void";
+}
+
+// Map type: {K: V} — compiled to a JS Map
+export interface MapType {
+	kind: "map";
+	keyType: DataType;
+	valueType: DataType;
 }
 
 // Struct type: named struct with fields and methods
@@ -90,7 +105,18 @@ export function isPrimitiveType(type: DataType): type is PrimitiveType {
 
 // Helper to check if a type is a valid array element type
 export function isArrayElementType(type: DataType): type is ArrayElementType {
-	return isPrimitiveType(type) || isStructType(type) || isEnumType(type) || isJType(type) || isTupleType(type) || isTypeParameterType(type) || isArrayType(type);
+	return (
+		isPrimitiveType(type) ||
+		isStructType(type) ||
+		isEnumType(type) ||
+		isJType(type) ||
+		isTupleType(type) ||
+		isTypeParameterType(type) ||
+		isArrayType(type) ||
+		isTraitType(type) ||
+		isFunctionType(type) ||
+		isMapType(type)
+	);
 }
 
 // Helper to check if a type is a type parameter
@@ -101,6 +127,16 @@ export function isTypeParameterType(type: DataType): type is TypeParameterType {
 // Helper to check if a type is a trait
 export function isTraitType(type: DataType): type is TraitType {
 	return typeof type === "object" && type.kind === "trait";
+}
+
+// Helper to check if a type is a function type
+export function isFunctionType(type: DataType): type is FunctionType {
+	return typeof type === "object" && type.kind === "function";
+}
+
+// Helper to check if a type is a map type
+export function isMapType(type: DataType): type is MapType {
+	return typeof type === "object" && type.kind === "map";
 }
 
 // Base interface for all AST nodes
@@ -327,6 +363,7 @@ export interface ForEachStatement extends ASTNode {
 export interface IfBranch {
 	condition: Expression;
 	body: Statement[];
+	resultExpression?: Expression; // Trailing value expression (when the if is used as a value)
 }
 
 export interface IfStatement extends ASTNode {
@@ -334,6 +371,7 @@ export interface IfStatement extends ASTNode {
 	ifBranch: IfBranch;
 	elseIfBranches: IfBranch[];
 	elseBranch: Statement[] | null;
+	elseResult?: Expression; // Trailing value expression of the else branch
 }
 
 // Function parameter: type#name (always immutable)
@@ -406,6 +444,7 @@ export interface MethodCall extends ASTNode {
 	object: Expression;
 	method: string;
 	arguments: Expression[];
+	namedArguments?: { name: string; value: Expression }[]; // model.with(count = 1)
 }
 
 // Member/property access: obj.property
@@ -451,19 +490,29 @@ export interface ImportStatement extends ASTNode {
 	isUnsafe: boolean; // true for <-! imports (JS modules)
 }
 
-// Enum declaration: E Color Red Green Blue ;
+// Enum declaration: E Color Red Green Blue ;  or  E Msg Inc SetName(s) ;  or  E Option<T> Some(T) None ;
 export interface EnumDeclaration extends ASTNode {
 	type: "EnumDeclaration";
 	name: string;
 	variants: string[];
+	payloads: { [variant: string]: DataType[] }; // Only variants that carry values
+	typeParameters: TypeParameterDecl[];
 	exported: boolean;
 }
 
-// Enum access: Color.Red
+// Enum access: Color.Red, or construction of a payload variant: Msg.SetName("bob")
 export interface EnumAccess extends ASTNode {
 	type: "EnumAccess";
 	enumName: string;
 	variant: string;
+	arguments?: Expression[];
+}
+
+// Struct method signature (exported to importing modules)
+export interface StructMethodSignature {
+	name: string;
+	parameters: Parameter[];
+	returnType: DataType | "void";
 }
 
 // Trait method signature (no body, just the contract)
@@ -532,11 +581,12 @@ export interface JLiteral extends ASTNode {
 // Pattern matching types
 export type Pattern = EnumPattern | LiteralPattern | StructPattern | TuplePattern | WildcardPattern | BindingPattern | JPattern;
 
-// Enum pattern: Color.Red
+// Enum pattern: Color.Red, or with payload: Msg.SetName(name)
 export interface EnumPattern {
 	kind: "enum";
 	enumName: string;
 	variant: string;
+	fields?: PatternField[];
 }
 
 // Literal pattern: 42, "hello", true
@@ -603,6 +653,7 @@ export interface MatchExpression extends ASTNode {
 	type: "MatchExpression";
 	value: Expression;
 	arms: MatchArm[];
+	fromIf?: boolean; // Desugared from an if used as a value
 }
 
 // Raw JavaScript injection: $js { code }
@@ -667,8 +718,16 @@ export interface ImportedModuleInfo {
 		{
 			fields: StructField[];
 			typeParameters?: TypeParameterDecl[];  // Type parameters for generic structs
+			methods?: StructMethodSignature[];
+			traitImplements?: string[];
 		}
 	>;
 	enums: Map<string, string[]>;
+	enumInfo?: Map<string, { payloads: { [variant: string]: DataType[] }; typeParameters: TypeParameterDecl[] }>;
+	syncFunctions?: Set<string>; // Exported functions compiled as plain (non-async) JS functions
+	// Every struct/enum declared in the module (exported or not), so values of those types that
+	// cross the module boundary (e.g. a function's return value) can still be typechecked
+	visibleStructs?: Map<string, { fields: StructField[]; typeParameters?: TypeParameterDecl[]; methods?: StructMethodSignature[]; traitImplements?: string[] }>;
+	visibleEnums?: Map<string, { variants: string[]; payloads: { [variant: string]: DataType[] }; typeParameters: TypeParameterDecl[] }>;
 	traits: Map<string, { methods: TraitMethodSignature[] }>;
 }

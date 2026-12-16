@@ -1,7 +1,7 @@
 export type PrimitiveType = "string" | "int" | "float" | "bool";
-export type DataType = PrimitiveType | ArrayType | TupleType | EnumType | StructType | JType | TypeParameterType | TraitType;
+export type DataType = PrimitiveType | ArrayType | TupleType | EnumType | StructType | JType | TypeParameterType | TraitType | FunctionType | MapType;
 export type Mutability = "immutable" | "mutable";
-export type ArrayElementType = PrimitiveType | StructType | EnumType | JType | TupleType | TypeParameterType | TraitType | ArrayType;
+export type ArrayElementType = PrimitiveType | StructType | EnumType | JType | TupleType | TypeParameterType | TraitType | ArrayType | FunctionType | MapType;
 export interface ArrayType {
     kind: "array";
     elementType: ArrayElementType;
@@ -16,6 +16,17 @@ export interface TupleType {
 export interface EnumType {
     kind: "enum";
     name: string;
+    typeArguments?: DataType[];
+}
+export interface FunctionType {
+    kind: "function";
+    params: DataType[];
+    returnType: DataType | "void";
+}
+export interface MapType {
+    kind: "map";
+    keyType: DataType;
+    valueType: DataType;
 }
 export interface StructType {
     kind: "struct";
@@ -46,6 +57,8 @@ export declare function isPrimitiveType(type: DataType): type is PrimitiveType;
 export declare function isArrayElementType(type: DataType): type is ArrayElementType;
 export declare function isTypeParameterType(type: DataType): type is TypeParameterType;
 export declare function isTraitType(type: DataType): type is TraitType;
+export declare function isFunctionType(type: DataType): type is FunctionType;
+export declare function isMapType(type: DataType): type is MapType;
 export interface ASTNode {
     type: string;
     line: number;
@@ -180,12 +193,14 @@ export interface ForEachStatement extends ASTNode {
 export interface IfBranch {
     condition: Expression;
     body: Statement[];
+    resultExpression?: Expression;
 }
 export interface IfStatement extends ASTNode {
     type: "IfStatement";
     ifBranch: IfBranch;
     elseIfBranches: IfBranch[];
     elseBranch: Statement[] | null;
+    elseResult?: Expression;
 }
 export interface Parameter {
     dataType: DataType;
@@ -238,6 +253,10 @@ export interface MethodCall extends ASTNode {
     object: Expression;
     method: string;
     arguments: Expression[];
+    namedArguments?: {
+        name: string;
+        value: Expression;
+    }[];
 }
 export interface MemberExpression extends ASTNode {
     type: "MemberExpression";
@@ -273,12 +292,22 @@ export interface EnumDeclaration extends ASTNode {
     type: "EnumDeclaration";
     name: string;
     variants: string[];
+    payloads: {
+        [variant: string]: DataType[];
+    };
+    typeParameters: TypeParameterDecl[];
     exported: boolean;
 }
 export interface EnumAccess extends ASTNode {
     type: "EnumAccess";
     enumName: string;
     variant: string;
+    arguments?: Expression[];
+}
+export interface StructMethodSignature {
+    name: string;
+    parameters: Parameter[];
+    returnType: DataType | "void";
 }
 export interface TraitMethodSignature {
     name: string;
@@ -332,6 +361,7 @@ export interface EnumPattern {
     kind: "enum";
     enumName: string;
     variant: string;
+    fields?: PatternField[];
 }
 export interface LiteralPattern {
     kind: "literal";
@@ -378,6 +408,7 @@ export interface MatchExpression extends ASTNode {
     type: "MatchExpression";
     value: Expression;
     arms: MatchArm[];
+    fromIf?: boolean;
 }
 export interface JSBlockStatement extends ASTNode {
     type: "JSBlockStatement";
@@ -442,8 +473,30 @@ export interface ImportedModuleInfo {
     structs: Map<string, {
         fields: StructField[];
         typeParameters?: TypeParameterDecl[];
+        methods?: StructMethodSignature[];
+        traitImplements?: string[];
     }>;
     enums: Map<string, string[]>;
+    enumInfo?: Map<string, {
+        payloads: {
+            [variant: string]: DataType[];
+        };
+        typeParameters: TypeParameterDecl[];
+    }>;
+    syncFunctions?: Set<string>;
+    visibleStructs?: Map<string, {
+        fields: StructField[];
+        typeParameters?: TypeParameterDecl[];
+        methods?: StructMethodSignature[];
+        traitImplements?: string[];
+    }>;
+    visibleEnums?: Map<string, {
+        variants: string[];
+        payloads: {
+            [variant: string]: DataType[];
+        };
+        typeParameters: TypeParameterDecl[];
+    }>;
     traits: Map<string, {
         methods: TraitMethodSignature[];
     }>;

@@ -81,21 +81,21 @@ export async function nextRequest(server) {
       data.waitingResolve = resolve;
     });
 }
-export async function respond(req, status, body) {
+export function respond(req, status, body) {
   const res = __requestData.get(req);
     if (!res) throw new Error('Invalid request or already responded');
     res.writeHead(status, { 'Content-Type': 'text/plain' });
     res.end(body);
     __requestData.delete(req);
 }
-export async function respondJson(req, status, data) {
+export function respondJson(req, status, data) {
   const res = __requestData.get(req);
     if (!res) throw new Error('Invalid request or already responded');
     res.writeHead(status, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(data));
     __requestData.delete(req);
 }
-export async function respondWithHeaders(req, status, body, headers) {
+export function respondWithHeaders(req, status, body, headers) {
   const res = __requestData.get(req);
     if (!res) throw new Error('Invalid request or already responded');
     const headerObj = { ...headers };
@@ -106,11 +106,11 @@ export async function respondWithHeaders(req, status, body, headers) {
     res.end(body);
     __requestData.delete(req);
 }
-export async function getQuery(req, key) {
+export function getQuery(req, key) {
   const params = new URLSearchParams(req.query);
     return params.get(key) || '';
 }
-export async function getQueryAll(req) {
+export function getQueryAll(req) {
   const params = new URLSearchParams(req.query);
     const result = {};
     for (const [k, v] of params.entries()) {
@@ -118,7 +118,7 @@ export async function getQueryAll(req) {
     }
     return result;
 }
-export async function parseBody(req) {
+export function parseBody(req) {
   try {
       return JSON.parse(req.body);
     } catch (e) {

@@ -11,16 +11,18 @@ These cause compile errors if violated. Read before writing any ZZ code.
 3. **No `undefined`** — only `_` (null). `?(x == _)` for null checks.
 4. **Variables must be declared with type** — `x = 5` is illegal. Write `i#x = 5`.
 5. **`#` = immutable (const), `~` = mutable (let)** — reassigning `#` variables is a compile error.
-6. **No lambdas or anonymous functions** — all functions must be named with `Z`.
+6. **No lambdas or anonymous functions** — all functions must be named with `Z`. Named functions are values: pass `addOne` where a function type like `i Z(i)` is expected.
 7. **No higher-order array methods** — no `.map()`, `.filter()`, `.reduce()`. Use `@(item#arr)` loops.
 8. **Tuples are always immutable** — `ti3~x` is illegal. Only `ti3#x`.
 9. **Fixed-size arrays cannot push/pop** — `i[5]#arr` has no `.push()` or `.pop()`.
 10. **Division always returns float** — `10 / 3` is `3.333...`, use `i(10 / 3)` for integer division.
 11. **Logical operators require boolean operands** — `!count` is illegal. Write `!(count > 0)`.
-12. **Struct fields accessible directly in methods** — no `this.` or `self.` prefix.
+12. **Struct fields and methods accessible directly in methods** — no `this.` or `self.` prefix: `count` reads a field, `subtotal()` calls another method of the same instance. Inside a method, `with(field = value)` returns an updated copy of the instance.
 13. **Last expression in a function is the return value** — no `return` keyword.
-14. **All functions compile to async/await** — all calls block by default.
+14. **All calls block** — a function compiles to a plain JS function, or to `async` only when it has to await (I/O, `$js` that awaits, calls through function values). You never write `await`.
 15. **String interpolation requires `s` prefix** — `s"Hello, {name}!"` not `"Hello, {name}!"`.
+16. **`s(` `i(` `f(` `b(` are casts** — never name a function parameter `f` and call it as `f(x)`; use `fn`.
+17. **Enum variants with values must get them** — `Msg.SetName("x")`. Without the values, `Msg.SetName` is the constructor function (`Msg Z(s)`), not a `Msg`.
 
 ## Types & Variables
 
@@ -56,6 +58,19 @@ s[]#words = ["a", "b"]          // string array
 ```
 
 Array methods: `.len()`, `.push(val)` (mutable dynamic only), `.pop()` (mutable dynamic only), `arr[i]` index access, `arr[i] = val` index assignment (mutable only).
+
+Copying operations (never modify the original — work on `#` arrays too):
+
+```
+i[]#a = [1, 2, 3]
+i[]#b = a + [4, 5]          // concatenation: [1, 2, 3, 4, 5]
+i[]#c = a.with(0, 10)       // replace one element: [10, 2, 3]
+i[]#d = a.without(1)        // remove one element: [1, 3]
+i#n = (a + b).len()         // methods chain after (...) too
+```
+
+The index of `.with(i, v)` and `.without(i)` must be in `0..len-1`; anything else (including
+a negative index) is a runtime error: `with(3, ...): index out of range for an array of length 3`.
 
 ### Multi-dimensional Arrays
 
@@ -125,6 +140,20 @@ Must use `s"..."` prefix. Plain `"..."` is a regular string literal.
 :
   // else body
 ;
+
+?(ready) start() ;                // one-liners: the statement may end at ;
+```
+
+### If as a Value
+
+When every branch (including a required `:` else) ends with an expression, the if is a value:
+
+```
+s#size = ?(n > 100) "big" :?(n > 10) "medium" : "small" ;
+
+s Z label(b#done)
+  ?(done) "[x]" : "[ ]" ;        // last expression of a function = its return value
+;
 ```
 
 ### While Loop
@@ -192,6 +221,36 @@ i#sum = add(3, 5)
 i#result = add(b=5, a=3)
 ```
 
+Functions can be called before they are declared (top-level functions are hoisted).
+
+### Function Types
+
+A function type is written `ReturnType Z(ParamTypes)`; a void one is `Z(ParamTypes)`.
+Any named function (or a payload enum constructor) can be passed where one is expected.
+
+```
+i Z twice(i Z(i)#fn i#x) fn(fn(x)) ;
+i Z addOne(i#n) n + 1 ;
+print(twice(addOne, 5))                    // 7
+
+i Z(i)~op = addOne                         // function-typed variable
+print(op(1))
+
+<T, U> U[] Z mapAll(T[]#xs U Z(T)#fn)      // generics are inferred through function types
+  U[]~out = []
+  @(x#xs) out.push(fn(x)) ;
+  out
+;
+
+S Button
+  s#label
+  Z(s)#onPress                             // function-typed struct field
+;
+Button("OK", log).onPress("clicked")       // call it like a method
+```
+
+There are still no lambdas or closures: a function value is always a named function.
+
 ## Structs
 
 ```
@@ -219,7 +278,26 @@ print(p.toString())               // method call
 q.x = 99                          // field assignment (mutable only)
 ```
 
-Fields accessible directly in methods (implicit self). Structs compile to JS classes.
+Fields and other methods are accessible directly in methods (implicit self): inside a method,
+`manhattan()` calls this instance's `manhattan`, and takes precedence over a top-level function
+of the same name. Structs compile to JS classes.
+Fields can be any type: arrays of structs (`Todo[]#todos`), enums, `J`, maps, functions, generic structs.
+
+### Immutable Updates: `.with()`
+
+`.with(field = value, ...)` returns a copy with some fields replaced; the original is unchanged.
+
+```
+S Todo
+  s#title
+  b#done
+
+  Todo Z toggled() with(done = !done) ;    // inside a method: copy of this instance
+;
+
+Todo#t = Todo("write", false)
+Todo#t2 = t.with(title = "ship", done = true)
+```
 
 ### Arrays of Structs
 
@@ -245,6 +323,39 @@ Color#c = Color.Red
 ```
 
 Type-safe: can't compare different enum types, can't use unknown variants.
+
+### Variants with Values (Sum Types)
+
+Variants can carry values, and enums can be generic:
+
+```
+E Msg
+  Inc
+  SetName(s)
+  Move(i#dx, i#dy)       // names are documentation only
+;
+
+E Option<T>
+  Some(T)
+  None
+;
+
+Msg#m = Msg.SetName("Ada")
+Option<i>#found = Option.Some(42)
+Option<i>#missing = Option.None
+
+??(m)
+  | Msg.Inc => print("inc")
+  | Msg.SetName(name) => print(name)        // bind the values
+  | Msg.Move(dx, 0) => print("horizontal")  // literals and nested patterns work
+  | Msg.Move(dx, dy) => print(s"{dx},{dy}")
+;
+
+Msg Z(s)#ctor = Msg.SetName                 // a variant without its values is its constructor
+```
+
+Enums with values compare by value: `Msg.Move(1, 2) == Msg.Move(1, 2)` is `true`.
+At runtime, plain variants are strings (`'Inc'`) and variants with values are frozen objects (`{ $tag: 'SetName', $0: 'Ada' }`).
 
 ## Traits
 
@@ -312,6 +423,12 @@ S Pair<A, B>
 ;
 
 Pair<i, s>#p = Pair<i, s>(42, "answer")
+
+// Generic structs work as array element types, including in struct fields
+Stack<i>[]#stacks = [Stack<i>([1, 2]), Stack<i>([3])]
+S Board
+  Stack<i>[]#columns
+;
 ```
 
 ### Generic Functions
@@ -417,6 +534,30 @@ J[]~configs = [{ host: "a" }, { host: "b" }]
 configs.push({ host: "c" })
 ```
 
+## Maps
+
+A typed map `{KeyType: ValueType}` compiles to a JS `Map`. Keys are usually `s` or `i`.
+
+```
+{s: i}~stock = { apples: 3, "green pears": 2 }   // literal: names, strings or numbers as keys
+{i: Todo}#byId = { 1: Todo("a", false) }
+{s: i[]}~groups = {}                              // empty map
+
+stock.set("kiwis", 10)       // mutable (~) maps only
+stock.del("apples")          // mutable (~) maps only
+stock.get("kiwis")           // 10 (null if missing; check .has() first)
+stock.has("apples")          // false
+stock.len()                  // 2
+stock.keys()                 // s[]
+stock.values()               // i[]
+
+{s: i}#more = stock.with("pears", 4)   // copy with a key added or replaced (# maps too)
+{s: i}#less = stock.without("kiwis")   // copy without a key (a missing key is fine)
+```
+
+`with`/`without` never change the original, so they're how a map in an immutable model
+(`Model#m`, an Elm-style `update`) gets updated: `m.with(counts = m.counts.with(k, 1))`.
+
 ## Pattern Matching
 
 ```
@@ -478,9 +619,21 @@ i Z classify(i#n)
     | _ => 0
   ;
 ;
+s#word = ??(n)
+  | 0 => "none"
+  | _ => "some"
+;
+
+// Enum variants with values (see Enums), nested patterns
+??(result)
+  | Option.Some(Color.Red) => print("red")
+  | Option.Some(c) => print("another color")
+  | Option.None => print("nothing")
+;
 ```
 
-Enum matches are checked for exhaustiveness at compile time.
+Enum matches are checked for exhaustiveness at compile time. Arms with a guard (`&`), or with
+literals inside a variant's values, don't count toward it: add an unguarded arm or `_`.
 
 ## Modules & Imports
 
@@ -522,8 +675,8 @@ math.add(1, 2)
 
 Setup: create a `pkg/` directory next to your source file, add `.zz` files with `->` exports.
 Compiled output goes to `compiled/pkg/` automatically.
-Packages can import from `std/` and quoted relative paths.
-Limitations: manual management, 1-level resolution, no versioning yet.
+Packages can import from `std/`, `pkg/` and quoted relative paths.
+Limitations: manual management, no versioning yet.
 
 ### Unsafe Imports (`<-!`) — from JS/npm, no type checking
 
@@ -533,7 +686,11 @@ Limitations: manual management, 1-level resolution, no versioning yet.
 <-! { helper } = "./lib/utils"
 ```
 
-Auto-compilation: safe imports auto-compile the imported .zz file if stale.
+Bare specifiers (`"fs"`, `"node-fetch"`) are left as written; relative ones get `.js` appended.
+
+Every imported .zz module is compiled too, all the way down, and fully type-checked (see `examples/31_modules.zz`). Its .js is
+rewritten only when it changes. Imported struct methods and trait implementations are checked.
+Import cycles are a compile error: move the shared parts into a module both can import.
 Only `std/` and `pkg/` are valid unquoted import prefixes.
 
 ## Error Handling
@@ -584,6 +741,14 @@ $js {
 ```
 
 No trailing `;` needed after `}`.
+
+A function containing `$js` stays a plain (sync) function unless the JS contains `await`,
+`Promise`, `.then(` or `fetch(`. If your JS returns a promise some other way, write `return await ...`.
+
+```
+->s Z upper(s#str) $js{ return str.toUpperCase(); } ;          // sync
+->s Z get(s#url) $js{ return await (await fetch(url)).text(); } ;  // async
+```
 
 ## Compile-Time Execution
 
@@ -756,6 +921,7 @@ s(x) i(x) f(x) b(x)  // type casting functions
 | `++` `--` | increment/decrement (mutable only) |
 | `+=` `-=` `*=` `/=` `%=` `**=` | compound assignment (mutable only) |
 | `..` | range (inclusive both ends) |
+| `a + b` on arrays | concatenation (new array) |
 
 ## Common Pitfalls
 
@@ -766,7 +932,10 @@ s(x) i(x) f(x) b(x)  // type casting functions
 | `if (x)` | `?(x != _)` or `?(x > 0)` — must be bool |
 | `const x = 5` | `i#x = 5` — type prefix required |
 | `let x = 5` | `i~x = 5` — `~` for mutable |
-| `arr.map(x => x * 2)` | `@(x#arr) ... ;` loop — no lambdas |
+| `arr.map(x => x * 2)` | `@(x#arr) ... ;` loop, or a generic helper taking a named function |
+| `{...obj, a: 1}` | `obj.with(a = 1)` |
+| `cond ? a : b` | `?(cond) a : b ;` |
+| `type T = A \| B` | `E T A(...) B(...) ;` — enum with values |
 | `arr.filter(x => x > 0)` | build new array in a loop |
 | `return value` | just write `value` as last expression |
 | `x?.field` | no optional chaining — check `?(x != _)` first |
@@ -792,20 +961,19 @@ s(x) i(x) f(x) b(x)  // type casting functions
 
 ## What ZZ Does NOT Have
 
-- No lambdas / anonymous functions / closures
+- No lambdas / anonymous functions / closures (named functions are values)
 - No `.map()`, `.filter()`, `.reduce()` on arrays
 - No classes / inheritance (use structs + traits)
 - No `undefined` (only `_` null)
 - No optional chaining (`?.`)
 - No nullish coalescing (`??`)
-- No ternary operator (`? :`) — use pattern matching or if/else
+- No ternary operator (`? :`) — an if with an else is a value: `?(c) a : b ;`
 - No destructuring in variable declarations (only in pattern matching)
-- No spread operator (`...`)
-- No async/await syntax (all calls are synchronous by default, compiled as async)
+- No spread operator (`...`) — use `.with()` and `a + b`
+- No async/await syntax (all calls block; the compiler decides which functions need to be async)
 - No `return` keyword (last expression is return value)
 - No `this` / `self` (struct fields accessed directly in methods)
 - No string methods beyond `.len()` and `.at()` (use std/string imports)
-- No type unions / sum types
 - No interfaces (use traits with `ZZ`)
 - No multiple constraints per type parameter (e.g., `<T: A + B>`)
 - No default parameter values
@@ -817,7 +985,15 @@ node dist/index.js file.zz            # compile to compiled/file.js
 node dist/index.js file.zz --run      # compile and execute
 node dist/index.js file.zz --stdout   # output JS to console
 node dist/index.js --repl             # interactive REPL
+node dist/index.js app.zz --outdir build
+                                      # app + every imported module under build/:
+                                      # std -> build/__std, modules outside the app's
+                                      # folder -> build/_lib, imported .js files copied
+node dist/index.js app.zz --outdir build --target browser   # same, for the browser
+node dist/index.js app.zz --line-markers                    # tag JS statements /*zz:LINE*/
 ```
+
+`--target browser` rejects Node-only std modules (fs, os, path, proc, server).
 
 ### REPL
 

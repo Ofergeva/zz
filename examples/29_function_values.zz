@@ -1,0 +1,39 @@
+// Function types, functions as values, and hoisting
+
+// Type syntax: ReturnType Z(ParamTypes)   — void: Z(ParamTypes)
+i Z twice(i Z(i)#fn i#x) fn(fn(x)) ;
+
+<T, U> U[] Z mapAll(T[]#xs U Z(T)#fn)
+  U[]~out = []
+  @(x#xs) out.push(fn(x)) ;
+  out
+;
+
+<T> T[] Z keep(T[]#xs b Z(T)#test)
+  T[]~out = []
+  @(x#xs)
+    ?(test(x)) out.push(x) ;
+  ;
+  out
+;
+
+// Functions can be used before they're declared
+print(twice(addOne, 5))
+print(mapAll([1, 2, 3], label))
+print(keep([1, 2, 3, 4, 5, 6], isEven))
+
+i Z addOne(i#n) n + 1 ;
+s Z label(i#n) s"#{n}" ;
+b Z isEven(i#n) n % 2 == 0 ;
+
+// Function-typed variables and struct fields
+i Z(i)~op = addOne
+print(op(10))
+
+S Button
+  s#label
+  Z(s)#onPress
+;
+Z log(s#what) print(s"pressed {what}") ;
+Button#ok = Button("OK", log)
+ok.onPress(ok.label)

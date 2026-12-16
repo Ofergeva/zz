@@ -1,49 +1,49 @@
-export async function assert(condition, message) {
+export function assert(condition, message) {
   if (!condition) {
       throw new Error(`Assertion failed: ${message}`);
     }
 }
-export async function assertEqual(actual, expected, message) {
+export function assertEqual(actual, expected, message) {
   if (actual !== expected) {
       throw new Error(`Assertion failed: ${message}. Expected ${expected}, got ${actual}`);
     }
 }
-export async function assertEqualStr(actual, expected, message) {
+export function assertEqualStr(actual, expected, message) {
   if (actual !== expected) {
       throw new Error(`Assertion failed: ${message}. Expected "${expected}", got "${actual}"`);
     }
 }
-export async function assertApprox(actual, expected, epsilon, message) {
+export function assertApprox(actual, expected, epsilon, message) {
   if (Math.abs(actual - expected) > epsilon) {
       throw new Error(`Assertion failed: ${message}. Expected ${expected} (±${epsilon}), got ${actual}`);
     }
 }
-export async function assertEqualBool(actual, expected, message) {
+export function assertEqualBool(actual, expected, message) {
   if (actual !== expected) {
       throw new Error(`Assertion failed: ${message}. Expected ${expected}, got ${actual}`);
     }
 }
-export async function assertNull(value, message) {
+export function assertNull(value, message) {
   if (value !== null) {
       throw new Error(`Assertion failed: ${message}. Expected null, got ${JSON.stringify(value)}`);
     }
 }
-export async function assertNotNull(value, message) {
+export function assertNotNull(value, message) {
   if (value === null) {
       throw new Error(`Assertion failed: ${message}. Expected non-null value`);
     }
 }
-export async function assertLen(arr, expected, message) {
+export function assertLen(arr, expected, message) {
   if (arr.length !== expected) {
       throw new Error(`Assertion failed: ${message}. Expected length ${expected}, got ${arr.length}`);
     }
 }
-export async function assertContains(str, substr, message) {
+export function assertContains(str, substr, message) {
   if (!str.includes(substr)) {
       throw new Error(`Assertion failed: ${message}. Expected "${str}" to contain "${substr}"`);
     }
 }
-export async function assertFalse(condition, message) {
+export function assertFalse(condition, message) {
   if (condition) {
       throw new Error(`Assertion failed: ${message}. Expected false, got true`);
     }
@@ -64,7 +64,7 @@ export async function runTest(name, testFn) {
       return new TestResult(name, false, e.message || String(e));
     }
 }
-export async function printResults(results) {
+export function printResults(results) {
   let passed = 0;
     let failed = 0;
 
@@ -98,9 +98,9 @@ export async function test(name, testFn) {
       return false;
     }
 }
-export async function fail(message) {
+export function fail(message) {
   throw new Error(message);
 }
-export async function skip(reason) {
+export function skip(reason) {
   console.log(`⊘ Skipped: ${reason}`);
 }

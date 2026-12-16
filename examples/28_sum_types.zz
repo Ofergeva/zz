@@ -1,0 +1,79 @@
+// Enums with payloads (sum types) and generic enums
+
+E Shape
+  Circle(f)
+  Rect(f#w, f#h)       // names are documentation only
+  Dot
+;
+
+E Option<T>
+  Some(T)
+  None
+;
+
+E Result<T>
+  Ok(T)
+  Err(s)
+;
+
+f Z area(Shape#sh)
+  ??(sh)
+    | Shape.Circle(r) => 3.14 * r * r
+    | Shape.Rect(w, h) => w * h
+    | Shape.Dot => 0.0
+  ;
+;
+
+Option<i> Z find(i[]#xs i#want)
+  Option<i>~found = Option.None
+  @(x#xs)
+    ?(x == want) found = Option.Some(x) ;
+  ;
+  found
+;
+
+Result<i> Z parseAge(s#text)
+  i#n = i(text)
+  ?(n < 0) Result.Err(s"negative age: {n}") : Result.Ok(n) ;
+;
+
+print(area(Shape.Circle(1.0)))
+print(area(Shape.Rect(2.0, 3.0)))
+
+// Literal and nested patterns, guards
+s Z describe(Option<i>#o)
+  ??(o)
+    | Option.Some(0) => "zero"
+    | Option.Some(n) & n > 100 => "big"
+    | Option.Some(n) => s"found {n}"
+    | Option.None => "nothing"
+  ;
+;
+print(describe(find([1, 2, 3], 2)))
+print(describe(find([1, 2, 3], 9)))
+print(describe(Option.Some(500)))
+
+??(parseAge("-3"))
+  | Result.Ok(age) => print(s"age {age}")
+  | Result.Err(msg) => print(s"error: {msg}")
+;
+
+// Payload enums compare by value
+print(Shape.Rect(1.0, 2.0) == Shape.Rect(1.0, 2.0))
+print(Shape.Circle(1.0) != Shape.Circle(2.0))
+
+// A payload variant without arguments is its constructor: a function value
+Shape Z(f)#makeCircle = Shape.Circle
+print(area(makeCircle(2.0)))
+
+// Nested patterns: match inside a variant's values
+E Color Red Green ;
+s Z colorName(Option<Color>#picked)
+  ??(picked)
+    | Option.Some(Color.Red) => "red"
+    | Option.Some(c) => "another color"
+    | Option.None => "no color"
+  ;
+;
+print(colorName(Option.Some(Color.Red)))
+print(colorName(Option.Some(Color.Green)))

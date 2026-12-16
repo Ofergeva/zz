@@ -1,0 +1,8 @@
+// Used by ./shapes.zz, which 31_modules.zz imports: a dependency two levels down
+
+->S Length
+  f#meters
+
+  s Z show() s"{meters}m" ;
+  Length Z plus(Length#other) with(meters = meters + other.meters) ;
+;

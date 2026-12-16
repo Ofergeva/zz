@@ -25,7 +25,16 @@ export function isPrimitiveType(type) {
 }
 // Helper to check if a type is a valid array element type
 export function isArrayElementType(type) {
-    return isPrimitiveType(type) || isStructType(type) || isEnumType(type) || isJType(type) || isTupleType(type) || isTypeParameterType(type) || isArrayType(type);
+    return (isPrimitiveType(type) ||
+        isStructType(type) ||
+        isEnumType(type) ||
+        isJType(type) ||
+        isTupleType(type) ||
+        isTypeParameterType(type) ||
+        isArrayType(type) ||
+        isTraitType(type) ||
+        isFunctionType(type) ||
+        isMapType(type));
 }
 // Helper to check if a type is a type parameter
 export function isTypeParameterType(type) {
@@ -34,4 +43,12 @@ export function isTypeParameterType(type) {
 // Helper to check if a type is a trait
 export function isTraitType(type) {
     return typeof type === "object" && type.kind === "trait";
+}
+// Helper to check if a type is a function type
+export function isFunctionType(type) {
+    return typeof type === "object" && type.kind === "function";
+}
+// Helper to check if a type is a map type
+export function isMapType(type) {
+    return typeof type === "object" && type.kind === "map";
 }

@@ -1,8 +1,13 @@
-import { Program } from "./ast.js";
+import { Program, ImportStatement } from "./ast.js";
 export interface CodeGenOptions {
     sourceDir: string;
     outputDir: string;
     stdLibDir: string;
+    resolveImport?: (stmt: ImportStatement) => string | undefined;
+    spawnImport?: string;
+    importedSync?: (stmt: ImportStatement) => Set<string> | undefined;
+    lineMarkers?: boolean;
+    sourceFile?: string;
 }
 export declare class CodeGenerator {
     private functionParams;
@@ -12,9 +17,25 @@ export declare class CodeGenerator {
     private hasSpawn;
     private currentStructFields;
     private structInstanceVars;
+    private helpers;
+    private localCallables;
+    private asyncCallables;
+    private importedSyncCallables;
+    private asyncChanged;
+    private bodyFrames;
     constructor(options?: CodeGenOptions);
     generate(program: Program): string;
+    private objectKey;
+    private objectFields;
+    usesSpawn(): boolean;
+    getSyncExports(program: Program): Set<string>;
+    private collectCallables;
+    private isSyncCallable;
+    private finishCallable;
+    private generateOnce;
     private generateStatement;
+    private marked;
+    private generateStatementCode;
     private generateEnumDeclaration;
     private generateStructDeclaration;
     private generateStructMethod;
@@ -37,10 +58,15 @@ export declare class CodeGenerator {
     private generateFunctionDeclaration;
     private generateFunctionCallCode;
     private generateExpression;
+    private generateDispatchedMethodCall;
+    private generateHelpers;
+    private wrapAwait;
     private serializeCompTimeValue;
     private generateMethodCallCodeWithoutAwait;
     private generateMatchExpression;
     private generatePatternCondition;
+    private patternTest;
+    private patternBindingPaths;
     private substituteBindingsInGuard;
     private generatePatternBindings;
 }

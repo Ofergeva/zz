@@ -727,6 +727,79 @@ print(s"Add: {pkgSum}")
 
 print("Package imports passed!")
 
+// === Sum Types, Function Values, Updates, Maps ===
+print("")
+print("=== Sum Types, Function Values, Updates, Maps ===")
+
+E Maybe<T>
+  Just(T)
+  Nothing
+;
+
+E StressMsg
+  Bump(i)
+  Rename(s)
+  Clear
+;
+
+S Counter
+  s#name
+  i#count
+  i[]#history
+
+  Counter Z bumped(i#by) with(count = count + by, history = history + [by]) ;
+  i Z total() count + history.len() ;
+  s Z summary() s"{name}: {total()}" ;   // calls a sibling method without a receiver
+;
+
+Counter Z applyMsg(Counter#c StressMsg#msg)
+  ??(msg)
+    | StressMsg.Bump(n) & n > 0 => c.bumped(n)
+    | StressMsg.Bump(_) => c
+    | StressMsg.Rename(name) => c.with(name = name)
+    | StressMsg.Clear => Counter(c.name, 0, [])
+  ;
+;
+
+Counter Z applyAll(Counter#start StressMsg[]#msgs Counter Z(Counter, StressMsg)#step)
+  Counter~c = start
+  @(msg#msgs) c = step(c, msg) ;
+  c
+;
+
+// applyAll is declared above, lookup() below: hoisting lets either order work
+Counter#counted = applyAll(Counter("a", 0, []), [StressMsg.Bump(2), StressMsg.Bump(-1), StressMsg.Rename("b"), StressMsg.Bump(5)], applyMsg)
+print(s"Counter: {counted.name} {counted.count} {counted.history.len()}")
+print(s"Summary: {counted.summary()}")
+print(s"Lookup: {lookup(5)} {lookup(50)}")
+
+Maybe<s> Z findName({i: s}#names i#key)
+  ?(names.has(key)) Maybe.Just(names.get(key)) : Maybe.Nothing ;
+;
+
+s Z lookup(i#key)
+  {i: s}#names = { 5: "five", 7: "seven" }
+  ??(findName(names, key))
+    | Maybe.Just(n) => n
+    | Maybe.Nothing => "?"
+  ;
+;
+
+i[]#base = [1, 2, 3]
+i[]#edited = (base + [4]).with(0, 10).without(1)
+print(s"Arrays: {edited[0]} {edited.len()} {base[0]}")
+{s: i}#tally = { a: 1 }
+{s: i}#tally2 = tally.with("b", 2).with("a", 5).without("zzz")
+print(s"Map copies: {tally.get("a")} {tally2.get("a")} {tally2.len()} {tally2.without("a").keys()}")
+?
+  print(base.with(3, 0))
+:(e)
+  print(s"Range check: {e.message}")
+;
+print(s"Enum equality: {StressMsg.Bump(1) == StressMsg.Bump(1)} {StressMsg.Bump(1) == StressMsg.Bump(2)}")
+
+print("Sum types, function values, updates and maps passed!")
+
 // === Test Complete ===
 print("")
 print("=== All Stress Tests Completed Successfully ===")

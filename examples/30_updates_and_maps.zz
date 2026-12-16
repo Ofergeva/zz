@@ -1,0 +1,77 @@
+// Immutable updates (.with), array operations, if/match as values, typed maps
+
+S Todo
+  s#title
+  b#done
+
+  // Inside a method, with(...) copies the current instance
+  Todo Z toggled() with(done = !done) ;
+;
+
+S Model
+  s#draft
+  Todo[]#todos       // struct fields can hold arrays of structs...
+;
+
+S Stack<T>
+  T[]#items
+;
+
+S Board
+  Stack<i>[]#columns // ...arrays of generic structs
+  J[]#notes          // ...and arrays of J objects
+;
+
+Model#m = Model("", [Todo("write", false)])
+Model#m2 = m.with(todos = m.todos + [Todo("ship", false)])
+Model#m3 = m2.with(todos = m2.todos.with(0, m2.todos[0].toggled()))
+print(s"{m.todos.len()} {m2.todos.len()} {m3.todos[0].done} {m2.todos[0].done}")
+print(m3.todos.without(0)[0].title)
+print((m.todos + m2.todos).len())                // methods chain after (...) too
+
+Board#board = Board([Stack<i>([1, 2]), Stack<i>([3])], [{ text: "hi" }])
+print(s"{board.columns[0].items[1]} {board.columns.len()} {board.notes.len()}")
+
+// if and match produce values
+i#n = 7
+s#size = ?(n > 5) "big" :?(n > 2) "medium" : "small" ;
+s#parity = ??(n % 2)
+  | 0 => "even"
+  | _ => "odd"
+;
+print(s"{size} {parity}")
+
+// Typed maps: {KeyType: ValueType}, compiled to a JS Map
+{s: i}~stock = { apples: 3, "green pears": 2 }
+stock.set("kiwis", 10)
+stock.del("apples")
+print(stock.get("kiwis"))
+print(stock.has("apples"))
+print(stock.keys())
+{i: Todo}#byId = { 1: Todo("a", false), 2: Todo("b", true) }
+print(byId.get(2).title)
+
+// Map copies: with(key, value) and without(key) leave the original alone
+{i: Todo}#added = byId.with(3, Todo("c", false))
+{i: Todo}#removed = byId.without(1)
+print(s"{byId.len()} {added.len()} {removed.len()} {removed.has(1)}")
+
+// A map inside an immutable model: counts per word, updated by copying
+S WordCount
+  {s: i}#counts
+
+  WordCount Z add(s#word)
+    i#seen = ?(counts.has(word)) counts.get(word) : 0 ;
+    with(counts = counts.with(word, seen + 1))
+  ;
+;
+WordCount#wc = WordCount({}).add("zz").add("js").add("zz")
+print(s"zz={wc.counts.get("zz")} js={wc.counts.get("js")}")
+
+// Array indexes must be in range: out of range is an error, not a silent no-op
+i[]#three = [1, 2, 3]
+?
+  print(three.without(5))
+:(e)
+  print(e.message)
+;

@@ -80,6 +80,11 @@ Every variable must be declared with its type. Typos become compile errors, not 
 - Strong static typing with type inference
 - **Generics** - Type-safe generic structs and functions with type inference and trait constraints
 - **Traits** - Compile-time contracts for polymorphism without inheritance
+- **Sum types** - Enum variants with values (`E Option<T> Some(T) None ;`), exhaustive matching
+- **Function values** - Named functions as typed values (`i Z(i)`), no closures
+- **Immutable updates** - `model.with(count = 1)`, `a + b`, `.with(i, v)`, `.without(i)` on arrays and `.with(k, v)`, `.without(k)` on maps; if/match as values
+- **Typed maps** - `{s: i}` compiled to a JS `Map`
+- **Module graph** - Imports are compiled and type-checked transitively; `--target browser` builds a self-contained folder
 - Immutable by default with explicit mutability
 - Concise syntax using symbols instead of keywords
 - Compiles to clean, readable JavaScript
@@ -114,6 +119,17 @@ node dist/index.js yourfile.zz --stdout
 
 # Compile to specific output file
 node dist/index.js yourfile.zz --output path/to/output.js
+
+# Write the program and every module it imports under a folder: std goes to
+# build/__std, modules outside the entry's folder to build/_lib, imported .js files are copied
+node dist/index.js yourfile.zz --outdir build
+
+# Same, for the browser: Node-only std modules (fs, os, path, proc, server) are rejected
+node dist/index.js yourfile.zz --outdir build --target browser
+
+# Tag each generated statement with /*zz:LINE*/ and start each file with
+# `// zz-source: <file.zz>`, so tools (e.g. test runners) can map JS lines back to .zz
+node dist/index.js yourfile.zz --line-markers
 
 # Show AST for debugging
 node dist/index.js yourfile.zz --ast
@@ -970,6 +986,119 @@ Point#p = Size(10, 20)     // ❌ Type mismatch
 Point#q = Point("a", "b")  // ❌ Field type mismatch
 print(p.z)                 // ❌ Unknown field
 ```
+
+---
+
+## Sum Types, Function Values, Updates & Maps
+
+### Enum Variants with Values
+
+```zz
+E Msg
+  Inc
+  SetName(s)
+  Move(i#dx, i#dy)     // value names are documentation only
+;
+
+E Option<T>
+  Some(T)
+  None
+;
+
+Msg#m = Msg.Move(3, 0)
+??(m)
+  | Msg.Inc => print("inc")
+  | Msg.SetName(name) => print(name)
+  | Msg.Move(dx, 0) => print(s"horizontal {dx}")   // literals and nested patterns
+  | Msg.Move(dx, dy) => print(s"{dx},{dy}")
+;
+
+Option<i>#none = Option.None
+print(Msg.Move(1, 2) == Msg.Move(1, 2))   // true: compared by value
+Msg Z(s)#ctor = Msg.SetName                // without values: the constructor function
+```
+
+Plain variants compile to strings as before; variants with values compile to frozen
+`{ $tag, $0, $1, ... }` objects. Arms with guards or literal values don't count toward exhaustiveness.
+
+### Function Types
+
+`ReturnType Z(ParamTypes)` (void: `Z(ParamTypes)`). Any named function is a value of its type;
+generic type parameters are inferred through function types. There are no lambdas or closures.
+
+```zz
+<T, U> U[] Z mapAll(T[]#xs U Z(T)#fn)
+  U[]~out = []
+  @(x#xs) out.push(fn(x)) ;
+  out
+;
+s Z label(i#n) s"#{n}" ;
+print(mapAll([1, 2, 3], label))     // ["#1", "#2", "#3"]
+```
+
+Struct fields can hold functions (`Z(s)#onPress`), called like methods: `button.onPress("x")`.
+Inside a method, other methods of the same struct are called without a receiver (`subtotal()`),
+just like fields are read without one.
+Functions can be called before they're declared.
+
+### Immutable Updates and Values
+
+```zz
+S Todo
+  s#title
+  b#done
+  Todo Z toggled() with(done = !done) ;     // inside a method: copy of this instance
+;
+S Model
+  Todo[]#todos                              // struct fields can be arrays of structs
+;
+
+Model#m = Model([Todo("a", false)])
+Model#m2 = m.with(todos = m.todos + [Todo("b", false)])      // a + b: concatenation
+Model#m3 = m2.with(todos = m2.todos.with(0, m2.todos[0].toggled()))
+i[]#rest = [1, 2, 3].without(0)                               // [2, 3]; index must be 0..len-1
+i#count = (m.todos + m2.todos).len()                          // methods chain after (...)
+
+s#size = ?(n > 5) "big" : "small" ;        // an if with an else is a value
+s#kind = ??(n) | 0 => "zero" | _ => "other" ;
+```
+
+### Generic Structs in Arrays
+
+```zz
+S Stack<T>
+  T[]#items
+;
+S Board
+  Stack<i>[]#columns     // generic structs as array elements, also in fields
+  J[]#notes
+;
+Board#b = Board([Stack<i>([1, 2]), Stack<i>([3])], [{ text: "hi" }])
+print(b.columns[0].items[1])   // 2
+```
+
+### Typed Maps
+
+```zz
+{s: i}~stock = { apples: 3, "green pears": 2 }
+stock.set("kiwis", 10)        // set/del: mutable maps only
+print(stock.get("kiwis"))     // also: has, del, len, keys, values
+
+{s: i}#more = stock.with("pears", 4)   // copies: work on # maps, never change the original
+{s: i}#less = stock.without("kiwis")
+```
+
+Array `.with(i, v)` and `.without(i)` need an index in `0..len-1`; out of range (or negative)
+is a runtime error naming the index and the length.
+
+### Sync Functions
+
+Calls always block, but the compiler only makes a JS function `async` when it must: when it
+awaits I/O, contains `$js` with `await`/`Promise`/`.then(`/`fetch(`, or calls a function value.
+Everything else compiles to a plain function, and calls to it don't use `await`.
+
+Runnable examples: `examples/28_sum_types.zz`, `29_function_values.zz`,
+`30_updates_and_maps.zz`, and `31_modules.zz` (imports two levels deep).
 
 ---
 
@@ -1842,7 +1971,7 @@ print("This goes to stdout")
 
 ## Synchronous Execution & Spawn
 
-ZZ is synchronous by default. Every function call blocks until it completes — there are no callbacks, promises, or async/await at the language level.
+ZZ is synchronous by default. Every function call blocks until it completes — there are no callbacks, promises, or async/await at the language level. (In the generated JS, only functions that really wait on something are `async`; see Sync Functions.)
 
 ### Blocking Calls (Default)
 
@@ -1994,11 +2123,12 @@ my-project/
 - The compiler resolves `pkg/module` to `pkg/module.zz` next to the source file
 - Full type checking — function signatures, structs, enums are all validated
 - Auto-compilation — packages are compiled to `compiled/pkg/` automatically
-- Stale detection — re-compiles only when the `.zz` source is newer than the `.js` output
+- Transitive — a package's own imports (std, pkg, relative) are compiled and type-checked too
+- Output files are rewritten only when their content changes
 
 **Current limitations:**
 - Packages are **manual** — create and manage the `pkg/` directory yourself (no automatic fetching yet)
-- 1-level resolution only — transitive package imports are not auto-resolved
+- Import cycles are a compile error
 - No versioning or dependency management (yet)
 
 ### Unsafe Imports (`<-!`)
@@ -2029,6 +2159,8 @@ Use unsafe imports when:
 - **Regular imports** (`"./path"`): Quoted. Paths are relative to the source `.zz` file. The compiler adjusts them for the output location.
 - `.js` extension is optional — the compiler appends it automatically.
 - Only `std/` and `pkg/` are valid unquoted import prefixes. Other unquoted paths produce a compile error.
+- Unsafe imports with a bare specifier (`<-! { x } = "lodash"`, `"node:fs"`) are emitted unchanged.
+- Every imported `.zz` module is compiled and fully type-checked, all the way down (structs' methods included). See `examples/31_modules.zz`.
 
 ### Using Imports
 

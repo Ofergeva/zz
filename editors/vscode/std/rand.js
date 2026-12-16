@@ -1,35 +1,35 @@
-export async function rand() {
+export function rand() {
   return Math.random();
 }
-export async function randInt(max) {
+export function randInt(max) {
   return Math.floor(Math.random() * max);
 }
-export async function randRange(min, max) {
+export function randRange(min, max) {
   return Math.floor(Math.random() * (max - min + 1)) + min;
 }
-export async function randFloat(min, max) {
+export function randFloat(min, max) {
   return Math.random() * (max - min) + min;
 }
-export async function randBool() {
+export function randBool() {
   return Math.random() < 0.5;
 }
-export async function dice(sides) {
+export function dice(sides) {
   return Math.floor(Math.random() * sides) + 1;
 }
-export async function rollDice(count, sides) {
+export function rollDice(count, sides) {
   let total = 0;
     for (let i = 0; i < count; i++) {
       total += Math.floor(Math.random() * sides) + 1;
     }
     return total;
 }
-export async function coin() {
+export function coin() {
   return Math.random() < 0.5 ? "heads" : "tails";
 }
-export async function chance(probability) {
+export function chance(probability) {
   return Math.random() < probability;
 }
-export async function randomId(length) {
+export function randomId(length) {
   const chars = "abcdefghijklmnopqrstuvwxyz0123456789";
     let result = "";
     for (let i = 0; i < length; i++) {

@@ -1,0 +1,13 @@
+<- { Length } = "./units"
+
+->E Shape
+  Square(Length)
+  Circle(Length)
+;
+
+->Length Z perimeter(Shape#shape)
+  ??(shape)
+    | Shape.Square(side) => Length(side.meters * 4.0)
+    | Shape.Circle(r) => Length(2.0 * 3.14159 * r.meters)
+  ;
+;
