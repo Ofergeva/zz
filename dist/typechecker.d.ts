@@ -3,6 +3,7 @@ export declare class TypeChecker {
     private variables;
     private functions;
     private enums;
+    private enumInfo;
     private structs;
     private traits;
     private errors;
@@ -18,6 +19,10 @@ export declare class TypeChecker {
     private pushError;
     check(program: Program, source?: string): string[];
     private registerEnum;
+    private variantPayload;
+    private enumHasPayloads;
+    private unifyTypes;
+    private inferEnumAccessType;
     private registerStruct;
     private registerTrait;
     private checkStructTraitImplementation;
@@ -30,7 +35,10 @@ export declare class TypeChecker {
     private checkStructDeclaration;
     private checkStructMethod;
     private checkMatchExpression;
+    private isIrrefutableFields;
+    private checkPatternFields;
     private checkPatternType;
+    private addFieldBindings;
     private addPatternBindings;
     private checkTryStatement;
     private checkIndexAssignment;
@@ -48,6 +56,17 @@ export declare class TypeChecker {
     private checkImportStatement;
     private checkIfStatement;
     private checkFunctionDeclaration;
+    private topLevelDecls;
+    private applyExpectedType;
+    private static MAP_METHODS;
+    private checkMapMethod;
+    private applyExpectedTypeAfterCheck;
+    private checkStructWith;
+    private methodDispatch;
+    private inferCallBindings;
+    private checkFunctionValueCall;
+    private functionValueType;
+    private isTopLevelDecl;
     private checkFunctionCall;
     private checkExpression;
     private checkCompTimeInnerExpression;

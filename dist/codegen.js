@@ -15,14 +15,107 @@ export class CodeGenerator {
     currentStructFields = new Set();
     // Track variables that are struct instances (for method resolution)
     structInstanceVars = new Set();
+    // Runtime helpers used by the generated code (emitted once at the top as `const __zz = {...}`)
+    helpers = new Set();
+    // Sync inference. Every ZZ function used to compile to an async JS function. Now a function
+    // (or struct method, keyed "Struct.method") is async only if its body awaits something.
+    // Decided by a fixed point: start with everything sync, generate, mark functions whose
+    // output contains `await` (or a $js block) as async, repeat until nothing changes.
+    localCallables = new Set();
+    asyncCallables = new Set();
+    importedSyncCallables = new Set();
+    asyncChanged = false;
+    bodyFrames = [];
     constructor(options) {
         this.options = options;
     }
     generate(program) {
+        this.localCallables = this.collectCallables(program);
+        this.asyncCallables.clear();
+        for (let pass = 0; pass < 100; pass++) {
+            this.asyncChanged = false;
+            const output = this.generateOnce(program);
+            if (!this.asyncChanged)
+                return output;
+        }
+        throw new Error("Internal error: sync inference did not converge");
+    }
+    // Object literal key. Inside struct methods, keys that are also field names are quoted so the
+    // field -> this.field rewrite (replaceFieldsWithThis) leaves them alone.
+    objectKey(key) {
+        if (!/^[A-Za-z_$][\w$]*$/.test(key) || this.currentStructFields.has(key))
+            return JSON.stringify(key);
+        return key;
+    }
+    objectFields(fields) {
+        return fields.map((f) => `${this.objectKey(f.name)}: ${this.generateExpression(f.value)}`).join(", ");
+    }
+    // Does the generated code use the spawn runtime? (valid after generate())
+    usesSpawn() {
+        return this.hasSpawn;
+    }
+    // Exported functions and struct methods compiled as plain functions (valid after generate())
+    getSyncExports(program) {
+        const out = new Set();
+        for (const stmt of program.statements) {
+            if (stmt.type === "FunctionDeclaration" && stmt.exported && this.isSyncCallable(stmt.name)) {
+                out.add(stmt.name);
+            }
+            if (stmt.type === "StructDeclaration" && stmt.exported) {
+                for (const m of stmt.methods) {
+                    if (this.isSyncCallable(`${stmt.name}.${m.name}`))
+                        out.add(`${stmt.name}.${m.name}`);
+                }
+            }
+        }
+        return out;
+    }
+    // All function names (at any depth) and struct methods declared in this module
+    collectCallables(program) {
+        const out = new Set();
+        const walk = (node) => {
+            if (Array.isArray(node)) {
+                node.forEach(walk);
+                return;
+            }
+            if (!node || typeof node !== "object")
+                return;
+            if (node.type === "FunctionDeclaration")
+                out.add(node.name);
+            if (node.type === "StructDeclaration") {
+                for (const m of node.methods)
+                    out.add(`${node.name}.${m.name}`);
+            }
+            for (const key of Object.keys(node)) {
+                if (key !== "evaluatedValue")
+                    walk(node[key]);
+            }
+        };
+        walk(program.statements);
+        return out;
+    }
+    isSyncCallable(key) {
+        if (this.localCallables.has(key))
+            return !this.asyncCallables.has(key);
+        return this.importedSyncCallables.has(key);
+    }
+    // After generating a callable's body: does it need to be async?
+    finishCallable(key, body, frame) {
+        const needsAsync = frame.js || /\bawait\b/.test(body);
+        if (needsAsync && !this.asyncCallables.has(key)) {
+            this.asyncCallables.add(key);
+            this.asyncChanged = true;
+        }
+        return this.asyncCallables.has(key);
+    }
+    generateOnce(program) {
         this.functionParams.clear();
         this.structFields.clear();
         this.structMethods.clear();
         this.structInstanceVars.clear();
+        this.helpers.clear();
+        this.importedSyncCallables.clear();
+        this.bodyFrames = [];
         this.hasSpawn = false;
         // Register built-in struct methods (Spawn)
         this.structMethods.set("Spawn", new Set(["onError"]));
@@ -33,16 +126,26 @@ export class CodeGenerator {
                 const methods = new Set(statement.methods.map((m) => m.name));
                 this.structMethods.set(statement.name, methods);
             }
+            else if (statement.type === "FunctionDeclaration") {
+                // Functions may be called before they're declared: register parameter names up front
+                this.functionParams.set(statement.name, statement.parameters.map((p) => p.name));
+            }
         }
         const lines = [];
         for (const statement of program.statements) {
             lines.push(this.generateStatement(statement));
         }
         let output = lines.join("\n");
+        if (this.helpers.size > 0) {
+            output = this.generateHelpers() + "\n" + output;
+        }
         if (this.hasSpawn) {
             // Calculate relative path from output to std/spawn.js
             let spawnImport;
-            if (this.options) {
+            if (this.options?.spawnImport) {
+                spawnImport = `import { Spawn } from "${this.options.spawnImport}";`;
+            }
+            else if (this.options) {
                 const absStdSpawn = path.join(this.options.stdLibDir, "spawn.js");
                 const relPath = path.relative(this.options.outputDir, absStdSpawn);
                 const normalized = relPath.split(path.sep).join("/");
@@ -103,6 +206,11 @@ export class CodeGenerator {
             case "MatchExpression":
                 return this.generateMatchExpression(statement);
             case "JSBlockStatement":
+                // Injected JS that awaits or looks like it produces a promise keeps the enclosing function
+                // async. (`await` is caught by the body scan; this catches `return fetch(...)`-style code.)
+                if (this.bodyFrames.length > 0 && /\bPromise\b|\.then\(|\bfetch\(/.test(statement.code)) {
+                    this.bodyFrames[this.bodyFrames.length - 1].js = true;
+                }
                 return statement.code;
             case "CompTimeFunctionDeclaration":
                 // Compile-time functions are not emitted to output
@@ -112,8 +220,19 @@ export class CodeGenerator {
                 return "";
         }
     }
+    // Unit variants are strings ('Red'); payload variants are constructors of frozen tagged objects:
+    // Msg.Set("x") -> { $tag: 'Set', $0: "x" }
     generateEnumDeclaration(decl) {
-        const variants = decl.variants.map((v) => `${v}: '${v}'`).join(", ");
+        const payloads = decl.payloads ?? {};
+        const variants = decl.variants
+            .map((v) => {
+            const payload = payloads[v];
+            if (!payload)
+                return `${v}: '${v}'`;
+            const params = payload.map((_, i) => `$${i}`).join(", ");
+            return `${v}: (${params}) => Object.freeze({ $tag: '${v}', ${params} })`;
+        })
+            .join(", ");
         const prefix = decl.exported ? "export " : "";
         return `${prefix}const ${decl.name} = Object.freeze({ ${variants} });`;
     }
@@ -136,6 +255,8 @@ ${methods}
         const isNonVoid = method.returnType !== "void";
         // Set current struct field context
         this.currentStructFields = new Set(structDecl.fields.map((f) => f.name));
+        const frame = { js: false };
+        this.bodyFrames.push(frame);
         // Generate body statements
         const bodyLines = method.body.map((s) => {
             // Replace field access with this.field
@@ -150,8 +271,10 @@ ${methods}
         }
         // Clear struct field context
         this.currentStructFields.clear();
+        this.bodyFrames.pop();
         const body = bodyLines.join("\n");
-        return `  async ${method.name}(${params}) {\n${body}\n  }`;
+        const isAsync = this.finishCallable(`${structDecl.name}.${method.name}`, body, frame);
+        return `  ${isAsync ? "async " : ""}${method.name}(${params}) {\n${body}\n  }`;
     }
     replaceFieldsWithThis(code, structDecl) {
         // Replace field names with this.field
@@ -160,7 +283,8 @@ ${methods}
         for (const field of structDecl.fields) {
             // Match the field name as a standalone identifier (not part of another word)
             // Use negative lookbehind and lookahead to avoid matching parts of other identifiers
-            const regex = new RegExp(`(?<![a-zA-Z0-9_\\.])${field.name}(?![a-zA-Z0-9_])`, "g");
+            // Not part of a longer name, not a quoted key, not a member access (x.field), but a spread (...field) is fine
+            const regex = new RegExp(`(?<![a-zA-Z0-9_"'$])(?<![^.]\\.)${field.name}(?![a-zA-Z0-9_"'])`, "g");
             result = result.replace(regex, `this.${field.name}`);
         }
         return result;
@@ -172,7 +296,28 @@ ${methods}
     }
     generateImportStatement(stmt) {
         let resolvedPath;
-        if (this.options) {
+        // Record which imported functions/methods are plain (sync) functions
+        const syncNames = !stmt.isUnsafe ? this.options?.importedSync?.(stmt) : undefined;
+        if (syncNames) {
+            for (const spec of stmt.specifiers) {
+                const local = spec.alias || spec.name;
+                if (syncNames.has(spec.name))
+                    this.importedSyncCallables.add(local);
+                for (const name of syncNames) {
+                    if (name.startsWith(spec.name + "."))
+                        this.importedSyncCallables.add(local + name.slice(spec.name.length));
+                }
+            }
+        }
+        const custom = this.options?.resolveImport?.(stmt);
+        if (custom !== undefined) {
+            resolvedPath = custom;
+        }
+        else if (stmt.isUnsafe && stmt.importKind === "relative" && !/^[./]/.test(stmt.source)) {
+            // Bare specifier (npm package, node:fs, https://...): leave untouched
+            resolvedPath = stmt.source;
+        }
+        else if (this.options) {
             if (stmt.importKind === "std") {
                 // std/string → <stdLibDir>/string → relative to outputDir
                 const moduleName = stmt.source.replace(/^std\//, "");
@@ -199,8 +344,10 @@ ${methods}
         else {
             resolvedPath = stmt.source;
         }
-        // Normalize extension: strip .js/.zz if present, always append .js
-        resolvedPath = resolvedPath.replace(/\.(js|zz)$/, "") + ".js";
+        // Normalize extension: strip .js/.zz if present, always append .js (not for bare specifiers)
+        if (custom === undefined && /^[./]/.test(resolvedPath)) {
+            resolvedPath = resolvedPath.replace(/\.(js|zz)$/, "") + ".js";
+        }
         if (stmt.namespace) {
             return `import * as ${stmt.namespace} from "${resolvedPath}";`;
         }
@@ -215,13 +362,13 @@ ${methods}
         return `import { ${specifiers} } from "${resolvedPath}";`;
     }
     generateIndexAssignment(stmt) {
-        const array = this.generateExpression(stmt.array);
+        const array = this.wrapAwait(this.generateExpression(stmt.array));
         const index = this.generateExpression(stmt.index);
         const value = this.generateExpression(stmt.value);
         return `${array}[${index}] = ${value};`;
     }
     generateFieldAssignment(stmt) {
-        const object = this.generateExpression(stmt.object);
+        const object = this.wrapAwait(this.generateExpression(stmt.object));
         const value = this.generateExpression(stmt.value);
         return `${object}.${stmt.field} = ${value};`;
     }
@@ -304,6 +451,8 @@ ${methods}
         this.functionParams.set(decl.name, decl.parameters.map((p) => p.name));
         const exportPrefix = decl.exported ? "export " : "";
         const params = decl.parameters.map((p) => p.name).join(", ");
+        const frame = { js: false };
+        this.bodyFrames.push(frame);
         // Generate body statements
         const bodyLines = decl.body.map((s) => {
             return "  " + this.generateStatement(s);
@@ -312,8 +461,10 @@ ${methods}
         if (decl.returnExpression) {
             bodyLines.push("  return " + this.generateExpression(decl.returnExpression) + ";");
         }
+        this.bodyFrames.pop();
         const body = bodyLines.join("\n");
-        return `${exportPrefix}async function ${decl.name}(${params}) {\n${body}\n}`;
+        const isAsync = this.finishCallable(decl.name, body, frame);
+        return `${exportPrefix}${isAsync ? "async " : ""}function ${decl.name}(${params}) {\n${body}\n}`;
     }
     generateFunctionCallCode(expr) {
         const paramNames = this.functionParams.get(expr.name);
@@ -363,6 +514,13 @@ ${methods}
             case "BinaryExpression": {
                 const left = this.generateExpression(expr.left);
                 const right = this.generateExpression(expr.right);
+                if (expr.arrayConcat) {
+                    return `${this.wrapAwait(left)}.concat(${right})`;
+                }
+                if (expr.enumEq) {
+                    this.helpers.add("eq");
+                    return `${expr.operator === "!=" ? "!" : ""}__zz.eq(${left}, ${right})`;
+                }
                 return `(${left} ${expr.operator} ${right})`;
             }
             case "UnaryExpression": {
@@ -410,7 +568,16 @@ ${methods}
                 return inner; // fallback
             }
             case "FunctionCall": {
-                return "await " + this.generateFunctionCallCode(expr);
+                if (expr.selfWith) {
+                    // with(field = value) inside a struct method: copy of `this`
+                    this.helpers.add("with");
+                    return `__zz.with(this, { ${this.objectFields(expr.arguments.map((a) => ({ name: a.name, value: a.value })))} })`;
+                }
+                const code = this.generateFunctionCallCode(expr);
+                // Calls through function values always await: the callee may be async
+                if (!expr.viaValue && this.isSyncCallable(expr.name))
+                    return code;
+                return "await " + code;
             }
             case "ArrayLiteral": {
                 const elements = expr.elements.map((e) => this.generateExpression(e)).join(", ");
@@ -427,13 +594,18 @@ ${methods}
                 return `Array.from({length: (${end}) - (${start}) + 1}, (_, i) => (${start}) + i)`;
             }
             case "IndexAccess": {
-                const array = this.generateExpression(expr.array);
+                const array = this.wrapAwait(this.generateExpression(expr.array));
                 const index = this.generateExpression(expr.index);
                 return `${array}[${index}]`;
             }
             case "MethodCall": {
-                const object = this.generateExpression(expr.object);
+                const object = this.wrapAwait(this.generateExpression(expr.object));
                 const args = expr.arguments.map((a) => this.generateExpression(a)).join(", ");
+                // Typechecker-resolved dispatch (preferred over the name heuristics below)
+                const dispatch = expr.dispatch;
+                if (dispatch) {
+                    return this.generateDispatchedMethodCall(expr, dispatch, object, args);
+                }
                 const builtinMethods = ["len", "push", "pop", "at", "has", "get", "set"];
                 // Heuristic: If object is a MemberExpression (like this.field), prefer built-ins
                 // Also treat Identifiers that are field names as member expressions
@@ -518,10 +690,14 @@ ${methods}
                 }
             }
             case "MemberExpression": {
-                const object = this.generateExpression(expr.object);
+                const object = this.wrapAwait(this.generateExpression(expr.object));
                 return `${object}.${expr.property}`;
             }
             case "EnumAccess": {
+                if (expr.arguments) {
+                    const args = expr.arguments.map((a) => this.generateExpression(a)).join(", ");
+                    return `${expr.enumName}.${expr.variant}(${args})`;
+                }
                 return `${expr.enumName}.${expr.variant}`;
             }
             case "StructInstantiation": {
@@ -558,8 +734,16 @@ ${methods}
                 }
             }
             case "JLiteral": {
+                const mapType = expr.mapType;
+                if (mapType) {
+                    const intKeys = mapType.keyType === "int";
+                    const entries = expr.fields
+                        .map((f) => `[${intKeys ? f.key : JSON.stringify(f.key)}, ${this.generateExpression(f.value)}]`)
+                        .join(", ");
+                    return entries ? `new Map([${entries}])` : `new Map()`;
+                }
                 const fields = expr.fields
-                    .map((f) => `${f.key}: ${this.generateExpression(f.value)}`)
+                    .map((f) => `${this.objectKey(f.key)}: ${this.generateExpression(f.value)}`)
                     .join(", ");
                 return `{${fields}}`;
             }
@@ -568,11 +752,13 @@ ${methods}
             case "SpawnExpression": {
                 this.hasSpawn = true;
                 if (expr.call.type === "FunctionCall") {
-                    return `new Spawn(${this.generateFunctionCallCode(expr.call)})`;
+                    const call = this.generateFunctionCallCode(expr.call);
+                    // A plain (sync) function returns a value, not a promise: wrap it
+                    return this.isSyncCallable(expr.call.name) ? `new Spawn((async () => ${call})())` : `new Spawn(${call})`;
                 }
                 else {
-                    // MethodCall — generate without await
-                    return `new Spawn(${this.generateMethodCallCodeWithoutAwait(expr.call)})`;
+                    // MethodCall — generate without await (wrapped: the method may be sync)
+                    return `new Spawn((async () => ${this.generateMethodCallCodeWithoutAwait(expr.call)})())`;
                 }
             }
             case "CompTimeExpression": {
@@ -584,6 +770,84 @@ ${methods}
                 return "null";
             }
         }
+    }
+    // Method call whose receiver type the typechecker resolved
+    generateDispatchedMethodCall(expr, dispatch, object, args) {
+        const argList = expr.arguments.map((a) => this.generateExpression(a));
+        switch (dispatch) {
+            case "len":
+                return `${object}.length`;
+            case "push":
+                return `${object}.push(${args})`;
+            case "pop":
+                return `${object}.pop()`;
+            case "at":
+                return `${object}.charAt(${args})`;
+            case "map-get":
+                return `${object}.get(${args})`;
+            case "map-has":
+                return `${object}.has(${args})`;
+            case "map-set":
+                return `${object}.set(${args})`;
+            case "map-del":
+                return `${object}.delete(${args})`;
+            case "map-len":
+                return `${object}.size`;
+            case "map-keys":
+                return `[...${object}.keys()]`;
+            case "map-values":
+                return `[...${object}.values()]`;
+            case "arr-with":
+                return `${object}.with(${args})`;
+            case "arr-without":
+                return `${object}.toSpliced(${argList[0]}, 1)`;
+            case "j-has":
+                return `(${args} in ${object})`;
+            case "j-get":
+                return `${object}[${args}]`;
+            case "j-set":
+                return `(${object}[${argList[0]}] = ${argList[1]})`;
+            case "j-len":
+                return `Object.keys(${object}).length`;
+            case "struct-with": {
+                this.helpers.add("with");
+                return `__zz.with(${object}, { ${this.objectFields(expr.namedArguments ?? [])} })`;
+            }
+            case "method": {
+                const structName = expr.dispatchStruct;
+                const call = `${object}.${expr.method}(${args})`;
+                return structName && this.isSyncCallable(`${structName}.${expr.method}`) ? call : `await ${call}`;
+            }
+            case "field":
+                return `await ${object}.${expr.method}(${args})`;
+            case "ufcs":
+            default: {
+                const call = args ? `${expr.method}(${object}, ${args})` : `${expr.method}(${object})`;
+                return this.isSyncCallable(expr.method) ? call : `await ${call}`;
+            }
+        }
+    }
+    // Runtime helper definitions, emitted only when used
+    generateHelpers() {
+        const defs = {
+            // Structural equality for enum values that carry payloads (tagged objects)
+            eq: `eq(a, b) {
+    if (a === b) return true;
+    if (a === null || b === null || typeof a !== "object" || typeof b !== "object" || a.$tag === undefined || a.$tag !== b.$tag) return false;
+    for (const k in a) if (!__zz.eq(a[k], b[k])) return false;
+    return true;
+  }`,
+            // Copy of a struct instance with some fields replaced (keeps its class)
+            with: `with(o, changes) {
+    return Object.assign(Object.create(Object.getPrototypeOf(o)), o, changes);
+  }`,
+        };
+        const body = [...this.helpers].map((h) => "  " + defs[h]).join(",\n");
+        return `const __zz = {\n${body}\n};`;
+    }
+    // `await f().x` parses as `await (f().x)` in JS; the ZZ meaning is `(await f()).x`
+    wrapAwait(code) {
+        return code.startsWith("await ") ? `(${code})` : code;
     }
     serializeCompTimeValue(value) {
         switch (value.kind) {
@@ -609,7 +873,7 @@ ${methods}
         }
     }
     generateMethodCallCodeWithoutAwait(expr) {
-        const object = this.generateExpression(expr.object);
+        const object = this.wrapAwait(this.generateExpression(expr.object));
         const args = expr.arguments.map((a) => this.generateExpression(a)).join(", ");
         const builtinMethods = ["len", "push", "pop", "at", "has", "get", "set"];
         // Heuristic: If object is a MemberExpression (like this.field), prefer built-ins
@@ -687,8 +951,6 @@ ${methods}
         const value = this.generateExpression(match.value);
         const tempVar = `__match_${match.line}`;
         const lines = [];
-        // Use async IIFE to support await inside match arms
-        lines.push(`(await (async function() {`);
         lines.push(`  const ${tempVar} = ${value};`);
         let first = true;
         for (const arm of match.arms) {
@@ -710,61 +972,15 @@ ${methods}
             }
             lines.push(`  }`);
         }
-        lines.push(`})())`);
-        return lines.join("\n");
+        // Arrow IIFE (keeps `this` inside struct methods); async only when an arm awaits
+        const inner = lines.join("\n");
+        if (/\bawait\b/.test(inner)) {
+            return `(await (async () => {\n${inner}\n})())`;
+        }
+        return `(() => {\n${inner}\n})()`;
     }
     generatePatternCondition(pattern, tempVar, guard) {
-        let cond;
-        switch (pattern.kind) {
-            case "wildcard":
-            case "binding":
-                cond = "true";
-                break;
-            case "enum":
-                cond = `${tempVar} === ${pattern.enumName}.${pattern.variant}`;
-                break;
-            case "literal":
-                cond = `${tempVar} === ${this.generateExpression(pattern.value)}`;
-                break;
-            case "struct": {
-                const structConds = [];
-                const fieldNames = this.structFields.get(pattern.structName);
-                if (fieldNames) {
-                    pattern.fields.forEach((f, i) => {
-                        if (f.pattern?.kind === "literal") {
-                            structConds.push(`${tempVar}.${fieldNames[i]} === ${this.generateExpression(f.pattern.value)}`);
-                        }
-                    });
-                }
-                cond = structConds.length > 0 ? structConds.join(" && ") : "true";
-                break;
-            }
-            case "tuple": {
-                const tupleConds = [];
-                pattern.elements.forEach((e, i) => {
-                    if (e.pattern?.kind === "literal") {
-                        tupleConds.push(`${tempVar}[${i}] === ${this.generateExpression(e.pattern.value)}`);
-                    }
-                });
-                cond = tupleConds.length > 0 ? tupleConds.join(" && ") : "true";
-                break;
-            }
-            case "j": {
-                const jConds = [];
-                for (const field of pattern.fields) {
-                    jConds.push(`"${field.key}" in ${tempVar}`);
-                    if (field.pattern?.kind === "literal") {
-                        jConds.push(`${tempVar}.${field.key} === ${this.generateExpression(field.pattern.value)}`);
-                    }
-                    if (field.pattern?.kind === "j") {
-                        const nestedCond = this.generatePatternCondition(field.pattern, `${tempVar}.${field.key}`);
-                        jConds.push(nestedCond);
-                    }
-                }
-                cond = jConds.length > 0 ? jConds.join(" && ") : "true";
-                break;
-            }
-        }
+        let cond = this.patternTest(pattern, tempVar);
         if (guard) {
             // Generate guard code and replace binding names with accessor expressions
             let guardCode = this.generateExpression(guard);
@@ -773,84 +989,92 @@ ${methods}
         }
         return cond;
     }
-    substituteBindingsInGuard(guardCode, pattern, tempVar) {
+    // JS condition testing whether the value at `v` matches `pattern` (bindings always match)
+    patternTest(pattern, v) {
+        const join = (conds) => {
+            const real = conds.filter((c) => c !== "true");
+            return real.length > 0 ? real.join(" && ") : "true";
+        };
+        const fieldTests = (fields, access) => fields.map((f, i) => (f.pattern ? this.patternTest(f.pattern, access(i)) : "true"));
         switch (pattern.kind) {
+            case "wildcard":
             case "binding":
-                // Replace the binding name with the temp variable
-                const bindingRegex = new RegExp(`(?<![a-zA-Z0-9_])${pattern.name}(?![a-zA-Z0-9_])`, "g");
-                return guardCode.replace(bindingRegex, tempVar);
+                return "true";
+            case "enum": {
+                if (!pattern.fields && !pattern.hasPayload) {
+                    return `${v} === ${pattern.enumName}.${pattern.variant}`;
+                }
+                const tagTest = `(${v} !== null && typeof ${v} === "object" && ${v}.$tag === "${pattern.variant}")`;
+                return join([tagTest, ...fieldTests(pattern.fields ?? [], (i) => `${v}.$${i}`)]);
+            }
+            case "literal":
+                return `${v} === ${this.generateExpression(pattern.value)}`;
             case "struct": {
-                let result = guardCode;
                 const fieldNames = this.structFields.get(pattern.structName);
-                if (fieldNames) {
-                    pattern.fields.forEach((f, i) => {
-                        if (f.binding) {
-                            const regex = new RegExp(`(?<![a-zA-Z0-9_])${f.binding}(?![a-zA-Z0-9_])`, "g");
-                            result = result.replace(regex, `${tempVar}.${fieldNames[i]}`);
-                        }
-                    });
-                }
-                return result;
+                if (!fieldNames)
+                    return "true";
+                return join(fieldTests(pattern.fields, (i) => `${v}.${fieldNames[i]}`));
             }
-            case "tuple": {
-                let result = guardCode;
-                pattern.elements.forEach((e, i) => {
-                    if (e.binding) {
-                        const regex = new RegExp(`(?<![a-zA-Z0-9_])${e.binding}(?![a-zA-Z0-9_])`, "g");
-                        result = result.replace(regex, `${tempVar}[${i}]`);
-                    }
-                });
-                return result;
-            }
+            case "tuple":
+                return join(fieldTests(pattern.elements, (i) => `${v}[${i}]`));
             case "j": {
-                let result = guardCode;
+                const jConds = [];
                 for (const field of pattern.fields) {
-                    if (field.binding) {
-                        const regex = new RegExp(`(?<![a-zA-Z0-9_])${field.binding}(?![a-zA-Z0-9_])`, "g");
-                        result = result.replace(regex, `${tempVar}.${field.key}`);
-                    }
+                    jConds.push(`"${field.key}" in ${v}`);
+                    if (field.pattern)
+                        jConds.push(this.patternTest(field.pattern, `${v}.${field.key}`));
                 }
-                return result;
+                return join(jConds);
             }
-            default:
-                return guardCode;
         }
     }
-    generatePatternBindings(pattern, tempVar) {
-        const bindings = [];
+    // Names bound by a pattern and the JS expression each one reads from
+    patternBindingPaths(pattern, v) {
+        const out = [];
+        const fromFields = (fields, access) => {
+            fields.forEach((f, i) => {
+                if (f.binding)
+                    out.push({ name: f.binding, path: access(i) });
+                if (f.pattern)
+                    out.push(...this.patternBindingPaths(f.pattern, access(i)));
+            });
+        };
         switch (pattern.kind) {
             case "binding":
-                bindings.push(`const ${pattern.name} = ${tempVar};`);
+                out.push({ name: pattern.name, path: v });
+                break;
+            case "enum":
+                fromFields(pattern.fields ?? [], (i) => `${v}.$${i}`);
                 break;
             case "struct": {
                 const fieldNames = this.structFields.get(pattern.structName);
-                if (fieldNames) {
-                    pattern.fields.forEach((f, i) => {
-                        if (f.binding) {
-                            bindings.push(`const ${f.binding} = ${tempVar}.${fieldNames[i]};`);
-                        }
-                    });
-                }
+                if (fieldNames)
+                    fromFields(pattern.fields, (i) => `${v}.${fieldNames[i]}`);
                 break;
             }
             case "tuple":
-                pattern.elements.forEach((e, i) => {
-                    if (e.binding) {
-                        bindings.push(`const ${e.binding} = ${tempVar}[${i}];`);
-                    }
-                });
+                fromFields(pattern.elements, (i) => `${v}[${i}]`);
                 break;
             case "j":
                 for (const field of pattern.fields) {
-                    if (field.binding) {
-                        bindings.push(`const ${field.binding} = ${tempVar}.${field.key};`);
-                    }
-                    if (field.pattern?.kind === "j") {
-                        bindings.push(...this.generatePatternBindings(field.pattern, `${tempVar}.${field.key}`));
-                    }
+                    if (field.binding)
+                        out.push({ name: field.binding, path: `${v}.${field.key}` });
+                    if (field.pattern)
+                        out.push(...this.patternBindingPaths(field.pattern, `${v}.${field.key}`));
                 }
                 break;
         }
-        return bindings;
+        return out;
+    }
+    substituteBindingsInGuard(guardCode, pattern, tempVar) {
+        let result = guardCode;
+        for (const { name, path } of this.patternBindingPaths(pattern, tempVar)) {
+            const regex = new RegExp(`(?<![a-zA-Z0-9_])${name}(?![a-zA-Z0-9_])`, "g");
+            result = result.replace(regex, path);
+        }
+        return result;
+    }
+    generatePatternBindings(pattern, tempVar) {
+        return this.patternBindingPaths(pattern, tempVar).map(({ name, path }) => `const ${name} = ${path};`);
     }
 }

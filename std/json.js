@@ -1,11 +1,11 @@
-export async function parse(jsonStr) {
+export function parse(jsonStr) {
   try {
       return JSON.parse(jsonStr);
     } catch (e) {
       return null;
     }
 }
-export async function parseArray(jsonStr) {
+export function parseArray(jsonStr) {
   try {
       const result = JSON.parse(jsonStr);
       if (Array.isArray(result)) return result;
@@ -14,7 +14,7 @@ export async function parseArray(jsonStr) {
       return [];
     }
 }
-export async function parseIntArray(jsonStr) {
+export function parseIntArray(jsonStr) {
   try {
       const result = JSON.parse(jsonStr);
       if (Array.isArray(result)) return result;
@@ -23,7 +23,7 @@ export async function parseIntArray(jsonStr) {
       return [];
     }
 }
-export async function parseStrArray(jsonStr) {
+export function parseStrArray(jsonStr) {
   try {
       const result = JSON.parse(jsonStr);
       if (Array.isArray(result)) return result;
@@ -32,16 +32,16 @@ export async function parseStrArray(jsonStr) {
       return [];
     }
 }
-export async function isArray(obj) {
+export function isArray(obj) {
   return Array.isArray(obj);
 }
-export async function stringify(obj) {
+export function stringify(obj) {
   return JSON.stringify(obj);
 }
-export async function format(obj, indent) {
+export function format(obj, indent) {
   return JSON.stringify(obj, null, indent);
 }
-export async function isValid(jsonStr) {
+export function isValid(jsonStr) {
   try {
       JSON.parse(jsonStr);
       return true;
@@ -49,7 +49,7 @@ export async function isValid(jsonStr) {
       return false;
     }
 }
-export async function get(obj, path) {
+export function get(obj, path) {
   const parts = path.split('.');
     let current = obj;
     for (const part of parts) {
@@ -58,15 +58,15 @@ export async function get(obj, path) {
     }
     return current;
 }
-export async function clone(obj) {
+export function clone(obj) {
   return JSON.parse(JSON.stringify(obj));
 }
-export async function merge(left, right) {
+export function merge(left, right) {
   return { ...left, ...right };
 }
-export async function keys(obj) {
+export function keys(obj) {
   return Object.keys(obj);
 }
-export async function values(obj) {
+export function values(obj) {
   return Object.values(obj);
 }

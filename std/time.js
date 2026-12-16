@@ -10,55 +10,55 @@ export class Duration {
   }
 
 }
-export async function now() {
+export function now() {
   return new Instant(Date.now());
 }
-export async function millis(n) {
+export function millis(n) {
   return new Duration(n);
 }
-export async function seconds(n) {
+export function seconds(n) {
   return new Duration(n * 1000);
 }
-export async function minutes(n) {
+export function minutes(n) {
   return new Duration(n * 60000);
 }
-export async function hours(n) {
+export function hours(n) {
   return new Duration(n * 3600000);
 }
-export async function days(n) {
+export function days(n) {
   return new Duration(n * 86400000);
 }
-export async function addInstant(inst, dur) {
+export function addInstant(inst, dur) {
   return new Instant(inst.millis + dur.millis);
 }
-export async function diffInstant(a, b) {
+export function diffInstant(a, b) {
   return new Duration(a.millis - b.millis);
 }
-export async function addDuration(a, b) {
+export function addDuration(a, b) {
   return new Duration(a.millis + b.millis);
 }
-export async function subDuration(a, b) {
+export function subDuration(a, b) {
   return new Duration(a.millis - b.millis);
 }
-export async function instantMillis(inst) {
+export function instantMillis(inst) {
   return inst.millis;
 }
-export async function durationMillis(dur) {
+export function durationMillis(dur) {
   return dur.millis;
 }
-export async function durationSeconds(dur) {
+export function durationSeconds(dur) {
   return Math.trunc(dur.millis / 1000);
 }
-export async function year(inst) {
+export function year(inst) {
   return new Date(inst.millis).getUTCFullYear();
 }
-export async function month(inst) {
+export function month(inst) {
   return new Date(inst.millis).getUTCMonth() + 1;
 }
-export async function day(inst) {
+export function day(inst) {
   return new Date(inst.millis).getUTCDate();
 }
-export async function weekday(inst) {
+export function weekday(inst) {
   const d = new Date(inst.millis).getUTCDay();
     return d === 0 ? 7 : d;
 }

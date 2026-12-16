@@ -1,66 +1,66 @@
 import fs from "fs";
 import fsPath from "path";
-export async function read(filePath) {
+export function read(filePath) {
   return fs.readFileSync(filePath, "utf8");
 }
-export async function write(filePath, content) {
+export function write(filePath, content) {
   fs.writeFileSync(filePath, content, "utf8");
 }
-export async function append(filePath, content) {
+export function append(filePath, content) {
   fs.appendFileSync(filePath, content, "utf8");
 }
-export async function touch(filePath) {
+export function touch(filePath) {
   if (!fs.existsSync(filePath)) { fs.writeFileSync(filePath, ""); }
 }
-export async function exists(filePath) {
+export function exists(filePath) {
   return fs.existsSync(filePath);
 }
-export async function isFile(filePath) {
+export function isFile(filePath) {
   try { return fs.statSync(filePath).isFile(); } catch { return false; }
 }
-export async function isDir(filePath) {
+export function isDir(filePath) {
   try { return fs.statSync(filePath).isDirectory(); } catch { return false; }
 }
-export async function size(filePath) {
+export function size(filePath) {
   return fs.statSync(filePath).size;
 }
-export async function mtime(filePath) {
+export function mtime(filePath) {
   return fs.statSync(filePath).mtimeMs;
 }
-export async function mkdir(dirPath) {
+export function mkdir(dirPath) {
   if (!fs.existsSync(dirPath)) { fs.mkdirSync(dirPath, { recursive: true }); }
 }
-export async function rmdir(dirPath) {
+export function rmdir(dirPath) {
   fs.rmdirSync(dirPath);
 }
-export async function rmrf(dirPath) {
+export function rmrf(dirPath) {
   fs.rmSync(dirPath, { recursive: true, force: true });
 }
-export async function rm(filePath) {
+export function rm(filePath) {
   fs.unlinkSync(filePath);
 }
-export async function cp(src, dst) {
+export function cp(src, dst) {
   fs.copyFileSync(src, dst);
 }
-export async function mv(oldPath, newPath) {
+export function mv(oldPath, newPath) {
   fs.renameSync(oldPath, newPath);
 }
-export async function basename(filePath) {
+export function basename(filePath) {
   return fsPath.basename(filePath);
 }
-export async function dirname(filePath) {
+export function dirname(filePath) {
   return fsPath.dirname(filePath);
 }
-export async function ext(filePath) {
+export function ext(filePath) {
   return fsPath.extname(filePath);
 }
-export async function realpath(filePath) {
+export function realpath(filePath) {
   return fsPath.resolve(filePath);
 }
-export async function relpath(from, to) {
+export function relpath(from, to) {
   return fsPath.relative(from, to);
 }
-export async function cprf(src, dst) {
+export function cprf(src, dst) {
   fs.cpSync(src, dst, { recursive: true });
 }
 export function readBuf(filePath) { return fs.readFileSync(filePath); }

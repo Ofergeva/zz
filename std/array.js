@@ -1,22 +1,22 @@
-export async function sort(arr) {
+export function sort(arr) {
   return [...arr].sort((a, b) => a - b);
 }
-export async function sortDesc(arr) {
+export function sortDesc(arr) {
   return [...arr].sort((a, b) => b - a);
 }
-export async function sum(arr) {
+export function sum(arr) {
   return arr.reduce((a, b) => a + b, 0);
 }
-export async function product(arr) {
+export function product(arr) {
   return arr.reduce((a, b) => a * b, 1);
 }
-export async function average(arr) {
+export function average(arr) {
   return arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : 0;
 }
-export async function minVal(arr) {
+export function minVal(arr) {
   return Math.min(...arr);
 }
-export async function maxVal(arr) {
+export function maxVal(arr) {
   return Math.max(...arr);
 }
 export function includes(arr, val) { return arr.includes(val); }

@@ -61,7 +61,21 @@ import {
 	TraitType,
 	TraitDeclaration,
 	TraitMethodSignature,
+	EnumPattern,
+	PatternField,
+	isFunctionType,
+	isMapType,
+	FunctionType,
+	MapType,
+	FunctionArgument,
+	MethodCall,
+	Identifier,
 } from "./ast.js";
+
+interface EnumInfo {
+	payloads: { [variant: string]: DataType[] };
+	typeParameters: TypeParameterDecl[];
+}
 import { formatError } from "./errors.js";
 
 interface VariableInfo {
@@ -74,6 +88,7 @@ interface FunctionInfo {
 	parameters: Parameter[];
 	returnType: DataType | "void";
 	line: number;
+	decl?: FunctionDeclaration; // Set for top-level functions registered in the hoisting pass
 	imported?: boolean; // True for imported functions (skip validation)
 	typeParameters?: TypeParameterDecl[];  // Type parameters for generic functions
 }
@@ -100,6 +115,7 @@ export class TypeChecker {
 	private variables: Map<string, VariableInfo> = new Map();
 	private functions: Map<string, FunctionInfo> = new Map();
 	private enums: Map<string, string[]> = new Map(); // enum name -> variants
+	private enumInfo: Map<string, EnumInfo> = new Map(); // enum name -> payloads + type params
 	private structs: Map<string, StructInfo> = new Map(); // struct name -> info
 	private traits: Map<string, TraitInfo> = new Map(); // trait name -> info
 	private errors: string[] = [];
@@ -130,6 +146,7 @@ export class TypeChecker {
 		this.variables.clear();
 		this.functions.clear();
 		this.enums.clear();
+		this.enumInfo.clear();
 		this.structs.clear();
 		this.traits.clear();
 		this.errors = [];
@@ -138,7 +155,7 @@ export class TypeChecker {
 		// Register Spawn as a built-in struct type (for ~> operator)
 		this.structs.set("Spawn", {
 			fields: [],
-			methods: new Map([["onError", { parameters: [{ dataType: "string" as DataType, name: "handler" }], returnType: { kind: "struct", name: "Spawn" } }]]),
+			methods: new Map([["onError", { parameters: [{ dataType: { kind: "function", params: ["string"], returnType: "void" } as DataType, name: "handler" }], returnType: { kind: "struct", name: "Spawn" } }]]),
 			line: 0,
 		});
 
@@ -152,6 +169,22 @@ export class TypeChecker {
 				this.registerTrait(statement);
 			} else if (statement.type === "CompTimeFunctionDeclaration") {
 				this.registerCompTimeFunction(statement);
+			}
+		}
+
+		// Types declared in imported modules, so values of those types can be checked even when the
+		// type itself isn't imported by name (registered under their original names; imports override)
+		for (const [, moduleInfo] of this.moduleTypes) {
+			for (const [name, st] of moduleInfo.visibleStructs ?? []) {
+				if (this.structs.has(name)) continue;
+				const methods = new Map<string, MethodInfo>();
+				for (const m of st.methods ?? []) methods.set(m.name, { parameters: m.parameters, returnType: m.returnType });
+				this.structs.set(name, { fields: st.fields, methods, line: 0, typeParameters: st.typeParameters, traitImplements: st.traitImplements });
+			}
+			for (const [name, en] of moduleInfo.visibleEnums ?? []) {
+				if (this.enums.has(name)) continue;
+				this.enums.set(name, en.variants);
+				this.enumInfo.set(name, { payloads: en.payloads, typeParameters: en.typeParameters });
 			}
 		}
 
@@ -170,6 +203,25 @@ export class TypeChecker {
 						this.traits.set(name, { methods: methodMap, line: 0 });
 					}
 				}
+			}
+		}
+
+		// Hoisting pass: top-level functions can be called before their declaration
+		this.topLevelDecls = new Set(program.statements);
+		for (const statement of program.statements) {
+			if (statement.type === "FunctionDeclaration") {
+				const existing = this.functions.get(statement.name);
+				if (existing) {
+					this.pushError(`Function '${statement.name}' already declared at line ${existing.line}. Cannot redeclare`, statement.line);
+					continue;
+				}
+				this.functions.set(statement.name, {
+					parameters: statement.parameters,
+					returnType: statement.returnType,
+					line: statement.line,
+					typeParameters: statement.typeParameters,
+					decl: statement,
+				});
 			}
 		}
 
@@ -204,6 +256,95 @@ export class TypeChecker {
 		}
 
 		this.enums.set(decl.name, decl.variants);
+		this.enumInfo.set(decl.name, { payloads: decl.payloads ?? {}, typeParameters: decl.typeParameters ?? [] });
+	}
+
+	// Payload types of an enum variant, with the enum's type arguments substituted when known
+	private variantPayload(enumType: EnumType | string, variant: string): DataType[] | undefined {
+		const name = typeof enumType === "string" ? enumType : enumType.name;
+		const info = this.enumInfo.get(name);
+		const payload = info?.payloads[variant];
+		if (!payload) return undefined;
+		const args = typeof enumType === "string" ? undefined : enumType.typeArguments;
+		if (!info || !args || info.typeParameters.length === 0) return payload;
+		const bindings = new Map<string, DataType>();
+		info.typeParameters.forEach((tp, i) => {
+			if (args[i]) bindings.set(tp.name, args[i]);
+		});
+		return payload.map((t) => this.substituteTypeParams(t, bindings, true));
+	}
+
+	private enumHasPayloads(type: DataType | null): boolean {
+		if (!type || !isEnumType(type)) return false;
+		const info = this.enumInfo.get(type.name);
+		return !!info && Object.keys(info.payloads).length > 0;
+	}
+
+	// Bind type parameters in `param` by structurally matching it against `arg`.
+	// Records conflicting bindings in `conflicts`.
+	private unifyTypes(
+		param: DataType | "void",
+		arg: DataType | "void" | null,
+		bindings: Map<string, DataType>,
+		conflicts?: { name: string; first: DataType; second: DataType }[],
+	): void {
+		if (!arg || param === "void" || arg === "void") return;
+		if (isTypeParameterType(param)) {
+			const existing = bindings.get(param.name);
+			if (!existing) {
+				bindings.set(param.name, arg);
+			} else if (!this.typesCompatible(arg, existing) && !this.typesCompatible(existing, arg)) {
+				conflicts?.push({ name: param.name, first: existing, second: arg });
+			} else if (existing === "int" && arg === "float") {
+				bindings.set(param.name, "float");
+			}
+			return;
+		}
+		if (isArrayType(param) && isArrayType(arg)) {
+			if (!arg.isEmpty) this.unifyTypes(param.elementType, arg.elementType, bindings, conflicts);
+			return;
+		}
+		if ((isStructType(param) && isStructType(arg)) || (isEnumType(param) && isEnumType(arg))) {
+			if (param.name === arg.name && param.typeArguments && arg.typeArguments) {
+				param.typeArguments.forEach((t, i) => this.unifyTypes(t, arg.typeArguments![i], bindings, conflicts));
+			}
+			return;
+		}
+		if (isFunctionType(param) && isFunctionType(arg)) {
+			param.params.forEach((t, i) => this.unifyTypes(t, arg.params[i] ?? null, bindings, conflicts));
+			this.unifyTypes(param.returnType, arg.returnType, bindings, conflicts);
+			return;
+		}
+		if (isMapType(param) && isMapType(arg)) {
+			this.unifyTypes(param.keyType, arg.keyType, bindings, conflicts);
+			this.unifyTypes(param.valueType, arg.valueType, bindings, conflicts);
+		}
+	}
+
+	// Type of an enum value expression: Color.Red, Msg.Set("x"), Option.Some(5) -> Option<i>
+	private inferEnumAccessType(expr: EnumAccess): EnumType | FunctionType | null {
+		if (!this.enums.has(expr.enumName)) return null;
+		const ctorPayload = this.enumInfo.get(expr.enumName)?.payloads[expr.variant];
+		if (ctorPayload && !expr.arguments) {
+			// Constructor used as a function value: Msg.SetName : Msg Z(s)
+			return { kind: "function", params: ctorPayload, returnType: { kind: "enum", name: expr.enumName } };
+		}
+		const info = this.enumInfo.get(expr.enumName);
+		const type: EnumType = { kind: "enum", name: expr.enumName };
+		if (info && info.typeParameters.length > 0) {
+			const payload = info.payloads[expr.variant];
+			const bindings = new Map<string, DataType>();
+			if (payload && expr.arguments) {
+				payload.forEach((t, i) => {
+					const arg = expr.arguments![i];
+					if (arg) this.unifyTypes(t, this.inferExpressionType(arg), bindings);
+				});
+			}
+			if (info.typeParameters.every((tp) => bindings.has(tp.name))) {
+				type.typeArguments = info.typeParameters.map((tp) => bindings.get(tp.name)!);
+			}
+		}
+		return type;
 	}
 
 	private registerStruct(decl: StructDeclaration): void {
@@ -583,6 +724,7 @@ export class TypeChecker {
 
 		// Check return expression if method has return type
 		if (method.returnExpression) {
+			if (method.returnType !== "void") this.applyExpectedType(method.returnExpression, method.returnType, method.line);
 			this.checkExpression(method.returnExpression, method.line);
 			const returnExprType = this.inferExpressionType(method.returnExpression);
 			if (returnExprType && method.returnType !== "void" && !this.typesCompatible(returnExprType, method.returnType)) {
@@ -625,7 +767,7 @@ export class TypeChecker {
 			// Check guard expression if present
 			if (arm.guard) {
 				this.checkExpression(arm.guard, arm.line);
-				this.requireBooleanCondition(arm.guard, arm.line, "Match guard");
+				this.requireBooleanCondition(arm.guard, arm.line, match.fromIf ? "If" : "Match guard");
 			}
 
 			// Check body statements
@@ -638,11 +780,11 @@ export class TypeChecker {
 				this.checkExpression(arm.resultExpression, arm.line);
 			}
 
-			// Track coverage for exhaustiveness checking
-			if (arm.pattern.kind === "wildcard" || arm.pattern.kind === "binding") {
+			// Track coverage for exhaustiveness checking (guarded or refutable arms don't count)
+			if (!arm.guard && (arm.pattern.kind === "wildcard" || arm.pattern.kind === "binding")) {
 				hasWildcard = true;
 			}
-			if (arm.pattern.kind === "enum") {
+			if (!arm.guard && arm.pattern.kind === "enum" && this.isIrrefutableFields(arm.pattern.fields)) {
 				coveredVariants.add(arm.pattern.variant);
 			}
 
@@ -665,11 +807,29 @@ export class TypeChecker {
 		}
 	}
 
+	private isIrrefutableFields(fields: PatternField[] | undefined): boolean {
+		if (!fields) return true;
+		return fields.every((f) => f.binding !== undefined || f.pattern?.kind === "wildcard" || f.pattern?.kind === "binding");
+	}
+
+	// Check nested pattern fields against their expected types
+	private checkPatternFields(fields: PatternField[], types: (DataType | null)[], line: number): void {
+		fields.forEach((field, i) => {
+			if (field.pattern) this.checkPatternType(field.pattern, types[i] ?? null, line);
+		});
+	}
+
 	private checkPatternType(pattern: Pattern, expected: DataType | null, line: number): void {
+		if (pattern.kind === "enum") {
+			// Annotation for codegen: payload variants are tagged objects, not strings
+			if (this.enumInfo.get(pattern.enumName)?.payloads[pattern.variant]) {
+				(pattern as any).hasPayload = true;
+			}
+		}
 		if (!expected) return;
 
 		switch (pattern.kind) {
-			case "enum":
+			case "enum": {
 				if (!isEnumType(expected) || expected.name !== pattern.enumName) {
 					this.errors.push(
 						`Pattern type mismatch at line ${line}: expected ${this.typeToString(expected)}, got ${pattern.enumName}.`,
@@ -679,15 +839,35 @@ export class TypeChecker {
 				const variants = this.enums.get(pattern.enumName);
 				if (variants && !variants.includes(pattern.variant)) {
 					this.errors.push(`Unknown variant '${pattern.variant}' in enum '${pattern.enumName}' at line ${line}.`);
+					break;
+				}
+				if (pattern.fields) {
+					const payload = this.variantPayload(isEnumType(expected) ? expected : pattern.enumName, pattern.variant);
+					if (!payload) {
+						this.pushError(`Variant '${pattern.enumName}.${pattern.variant}' carries no values, so it can't be destructured`, line);
+					} else if (payload.length !== pattern.fields.length) {
+						this.pushError(
+							`Variant '${pattern.enumName}.${pattern.variant}' carries ${payload.length} value(s), but the pattern has ${pattern.fields.length}`,
+							line,
+						);
+					} else {
+						this.checkPatternFields(pattern.fields, payload, line);
+					}
 				}
 				break;
-			case "struct":
+			}
+			case "struct": {
 				if (!isStructType(expected) || expected.name !== pattern.structName) {
 					this.errors.push(
 						`Pattern type mismatch at line ${line}: expected ${this.typeToString(expected)}, got ${pattern.structName}.`,
 					);
 				}
+				const structInfo = this.structs.get(pattern.structName);
+				if (structInfo) {
+					this.checkPatternFields(pattern.fields, structInfo.fields.map((f) => f.dataType), line);
+				}
 				break;
+			}
 			case "tuple":
 				if (!isTupleType(expected)) {
 					this.errors.push(`Cannot use tuple pattern on ${this.typeToString(expected)} at line ${line}.`);
@@ -709,8 +889,25 @@ export class TypeChecker {
 		}
 	}
 
+	private addFieldBindings(fields: PatternField[], types: (DataType | null)[], line: number): void {
+		fields.forEach((field, i) => {
+			const t = types[i] ?? null;
+			if (field.binding && t) {
+				this.variables.set(field.binding, { dataType: t, mutability: "immutable", line });
+			}
+			if (field.pattern) this.addPatternBindings(field.pattern, t, line);
+		});
+	}
+
 	private addPatternBindings(pattern: Pattern, valueType: DataType | null, line: number): void {
 		switch (pattern.kind) {
+			case "enum": {
+				if (pattern.fields) {
+					const payload = this.variantPayload(valueType && isEnumType(valueType) ? valueType : pattern.enumName, pattern.variant);
+					if (payload) this.addFieldBindings(pattern.fields, payload, line);
+				}
+				break;
+			}
 			case "binding":
 				if (valueType) {
 					this.variables.set(pattern.name, {
@@ -723,15 +920,7 @@ export class TypeChecker {
 			case "struct": {
 				const structInfo = this.structs.get(pattern.structName);
 				if (structInfo) {
-					pattern.fields.forEach((field, i) => {
-						if (field.binding && structInfo.fields[i]) {
-							this.variables.set(field.binding, {
-								dataType: structInfo.fields[i].dataType,
-								mutability: "immutable",
-								line,
-							});
-						}
-					});
+					this.addFieldBindings(pattern.fields, structInfo.fields.map((f) => f.dataType), line);
 				}
 				break;
 			}
@@ -871,6 +1060,7 @@ export class TypeChecker {
 			return;
 		}
 
+		this.applyExpectedType(stmt.value, field.dataType, stmt.line);
 		// Check that the value type matches the field type
 		const valueType = this.inferExpressionType(stmt.value);
 		if (valueType && !this.typesCompatible(valueType, field.dataType)) {
@@ -895,6 +1085,8 @@ export class TypeChecker {
 		if (isTupleType(decl.dataType) && decl.mutability === "mutable") {
 			this.errors.push(`Tuples must be immutable at line ${decl.line}. Use # instead of ~.`);
 		}
+
+		this.applyExpectedType(decl.value, decl.dataType, decl.line);
 
 		// Validate the expression (checks for type errors in arithmetic, etc.)
 		this.checkExpression(decl.value, decl.line);
@@ -942,6 +1134,8 @@ export class TypeChecker {
 			);
 			return;
 		}
+
+		this.applyExpectedType(assignment.value, varInfo.dataType, assignment.line);
 
 		// Validate the expression
 		this.checkExpression(assignment.value, assignment.line);
@@ -1166,12 +1360,27 @@ export class TypeChecker {
 				const structType = moduleInfo.structs.get(originalName);
 				if (structType) {
 					const methods = new Map<string, MethodInfo>();
+					for (const m of structType.methods ?? []) {
+						methods.set(m.name, { parameters: m.parameters, returnType: m.returnType });
+					}
 					this.structs.set(localName, {
 						fields: structType.fields,
 						methods,
 						line: stmt.line,
 						typeParameters: structType.typeParameters,
+						traitImplements: structType.traitImplements,
 					});
+					resolved = true;
+				}
+
+				// Check if it's an exported trait
+				const traitType = moduleInfo.traits.get(originalName);
+				if (traitType && !this.traits.has(localName)) {
+					const methods = new Map<string, MethodInfo>();
+					for (const m of traitType.methods) {
+						methods.set(m.name, { parameters: m.parameters, returnType: m.returnType });
+					}
+					this.traits.set(localName, { methods, line: stmt.line });
 					resolved = true;
 				}
 
@@ -1179,6 +1388,8 @@ export class TypeChecker {
 				const enumVariants = moduleInfo.enums.get(originalName);
 				if (enumVariants) {
 					this.enums.set(localName, enumVariants);
+					const info = moduleInfo.enumInfo?.get(originalName);
+					this.enumInfo.set(localName, { payloads: info?.payloads ?? {}, typeParameters: info?.typeParameters ?? [] });
 					resolved = true;
 				}
 			}
@@ -1226,23 +1437,27 @@ export class TypeChecker {
 	}
 
 	private checkFunctionDeclaration(decl: FunctionDeclaration): void {
-		// Check if function already declared
-		if (this.functions.has(decl.name)) {
-			const existing = this.functions.get(decl.name)!;
-			this.errors.push(
-				`Function '${decl.name}' already declared at line ${existing.line}. ` +
-					`Cannot redeclare at line ${decl.line}.`,
-			);
+		const existing = this.functions.get(decl.name);
+		if (existing && existing.decl !== decl) {
+			// Top-level duplicates were already reported by the hoisting pass
+			if (!existing.decl || !this.isTopLevelDecl(decl)) {
+				this.errors.push(
+					`Function '${decl.name}' already declared at line ${existing.line}. ` +
+						`Cannot redeclare at line ${decl.line}.`,
+				);
+			}
 			return;
 		}
 
-		// Register function before checking body (for recursion)
-		this.functions.set(decl.name, {
-			parameters: decl.parameters,
-			returnType: decl.returnType,
-			line: decl.line,
-			typeParameters: decl.typeParameters,
-		});
+		// Register nested functions before checking the body (for recursion)
+		if (!existing) {
+			this.functions.set(decl.name, {
+				parameters: decl.parameters,
+				returnType: decl.returnType,
+				line: decl.line,
+				typeParameters: decl.typeParameters,
+			});
+		}
 
 		// Save current variables and type param constraints (for scope)
 		const savedVariables = new Map(this.variables);
@@ -1271,6 +1486,7 @@ export class TypeChecker {
 
 		// Check return expression if function has return type
 		if (decl.returnExpression) {
+			if (decl.returnType !== "void") this.applyExpectedType(decl.returnExpression, decl.returnType, decl.line);
 			this.checkExpression(decl.returnExpression, decl.line);
 			const returnExprType = this.inferExpressionType(decl.returnExpression);
 			if (returnExprType && decl.returnType !== "void" && !this.typesCompatible(returnExprType, decl.returnType)) {
@@ -1291,6 +1507,200 @@ export class TypeChecker {
 		// Restore variables and constraints (exit scope)
 		this.variables = savedVariables;
 		this.typeParamConstraints = savedConstraints;
+	}
+
+	private topLevelDecls: Set<Statement> = new Set();
+
+	// Push an expected type into an expression before it's checked. Currently: a { ... } literal
+	// where a map {K: V} is expected becomes a map literal (also inside arrays and if/match values).
+	private applyExpectedType(expr: Expression, expected: DataType | "void", line: number): void {
+		if (expected === "void") return;
+		if (expr.type === "JLiteral" && isMapType(expected)) {
+			(expr as any).mapType = expected;
+			if (expected.keyType !== "string" && expected.keyType !== "int") {
+				this.pushError(`Map literals need string or int keys; build a ${this.typeToString(expected)} with .set()`, line);
+			}
+			for (const field of expr.fields) {
+				if (expected.keyType === "int" && !/^-?\d+$/.test(field.key)) {
+					this.pushError(`Map key '${field.key}' is not an int (map is ${this.typeToString(expected)})`, line);
+				}
+				this.applyExpectedType(field.value, expected.valueType, line);
+			}
+			return;
+		}
+		if (expr.type === "ArrayLiteral" && isArrayType(expected)) {
+			for (const el of expr.elements) this.applyExpectedType(el, expected.elementType, line);
+			return;
+		}
+		if (expr.type === "MatchExpression") {
+			for (const arm of expr.arms) {
+				if (arm.resultExpression) this.applyExpectedType(arm.resultExpression, expected, line);
+			}
+		}
+	}
+
+	private static MAP_METHODS: Record<string, number> = { get: 1, has: 1, set: 2, del: 1, len: 0, keys: 0, values: 0 };
+
+	private checkMapMethod(expr: MethodCall, mapType: MapType, line: number): void {
+		const arity = TypeChecker.MAP_METHODS[expr.method];
+		if (arity === undefined) {
+			// UFCS fallback: m.foo(x) == foo(m, x)
+			if (!this.functions.has(expr.method)) {
+				this.pushError(`Unknown map method '${expr.method}'. Map methods: ${Object.keys(TypeChecker.MAP_METHODS).join(", ")}`, line);
+			}
+			return;
+		}
+		if (expr.arguments.length !== arity) {
+			this.pushError(`Map method '${expr.method}' takes ${arity} argument(s), got ${expr.arguments.length}`, line);
+			return;
+		}
+		if ((expr.method === "set" || expr.method === "del") && expr.object.type === "Identifier") {
+			const varInfo = this.variables.get(expr.object.name);
+			if (varInfo && varInfo.mutability === "immutable") {
+				this.pushError(`Cannot call '${expr.method}' on immutable map '${expr.object.name}'. Declare it with ~ to change it`, line);
+			}
+		}
+		if (arity > 0) {
+			const keyType = this.inferExpressionType(expr.arguments[0]);
+			if (keyType && !this.typesCompatible(keyType, mapType.keyType)) {
+				this.pushError(`Map key should be ${this.typeToString(mapType.keyType)}, got ${this.typeToString(keyType)}`, line);
+			}
+		}
+		if (expr.method === "set") {
+			this.applyExpectedType(expr.arguments[1], mapType.valueType, line);
+			this.checkExpression(expr.arguments[1], line);
+			const valueType = this.inferExpressionType(expr.arguments[1]);
+			if (valueType && !this.typesCompatible(valueType, mapType.valueType)) {
+				this.pushError(`Map value should be ${this.typeToString(mapType.valueType)}, got ${this.typeToString(valueType)}`, line);
+			}
+		}
+	}
+
+	// For arguments that were checked before their expected type was known (method calls)
+	private applyExpectedTypeAfterCheck(expr: Expression, expected: DataType | "void", line: number): void {
+		const before = expr.type === "JLiteral" && !!(expr as any).mapType;
+		this.applyExpectedType(expr, expected, line);
+		if (expr.type === "JLiteral" && !before && (expr as any).mapType) {
+			this.checkExpression(expr, line);
+		}
+	}
+
+	// model.with(count = 1, name = "x"): a copy of a struct with some fields replaced
+	private checkStructWith(expr: MethodCall, objectType: StructType, structInfo: StructInfo, line: number): void {
+		if (expr.arguments.length > 0 || !expr.namedArguments || expr.namedArguments.length === 0) {
+			this.pushError(`.with() takes named arguments: ${objectType.name}.with(field = value, ...)`, line);
+			return;
+		}
+		const bindings = new Map<string, DataType>();
+		if (structInfo.typeParameters && objectType.typeArguments) {
+			structInfo.typeParameters.forEach((tp, i) => bindings.set(tp.name, objectType.typeArguments![i]));
+		}
+		const seen = new Set<string>();
+		for (const arg of expr.namedArguments) {
+			const field = structInfo.fields.find((f) => f.name === arg.name);
+			if (!field) {
+				this.pushError(`Unknown field '${arg.name}' on struct '${objectType.name}'`, line);
+				continue;
+			}
+			if (seen.has(arg.name)) {
+				this.pushError(`Field '${arg.name}' given twice in .with()`, line);
+			}
+			seen.add(arg.name);
+			const want = this.substituteTypeParams(field.dataType, bindings, true);
+			this.applyExpectedType(arg.value, want, line);
+			const got = this.inferExpressionType(arg.value);
+			if (got && !this.typesCompatible(got, want)) {
+				this.pushError(`Type mismatch: field '${arg.name}' of struct '${objectType.name}' expects ${this.typeToString(want)}, got ${this.typeToString(got)}`, line);
+			}
+		}
+	}
+
+	// How codegen should emit a method call, decided from the receiver's type.
+	// Returns undefined when the receiver type is unknown (codegen then falls back to name heuristics).
+	private methodDispatch(objectType: DataType | null, expr: MethodCall): string | undefined {
+		if (!objectType) return undefined;
+		const m = expr.method;
+		const isUfcs = () => this.functions.has(m) || this.variables.has(m);
+		if (objectType === "string") {
+			if (m === "len") return "len";
+			if (m === "at") return "at";
+			return "ufcs";
+		}
+		if (isTupleType(objectType)) {
+			return m === "len" ? "len" : "ufcs";
+		}
+		if (isArrayType(objectType)) {
+			if (["len", "push", "pop"].includes(m)) return m;
+			if (m === "with") return "arr-with";
+			if (m === "without") return "arr-without";
+			return "ufcs";
+		}
+		if (isJType(objectType)) {
+			if (["has", "get", "set", "len"].includes(m)) return "j-" + m;
+			return "ufcs";
+		}
+		if (isMapType(objectType)) {
+			if (["has", "get", "set", "len", "del", "keys", "values"].includes(m)) return "map-" + m;
+			return "ufcs";
+		}
+		if (isStructType(objectType)) {
+			const info = this.structs.get(objectType.name);
+			if (info?.methods.has(m)) return "method";
+			if (m === "with") return "struct-with";
+			if (info?.fields.some((f) => f.name === m && isFunctionType(f.dataType))) return "field";
+			return isUfcs() ? "ufcs" : "method";
+		}
+		if (isTraitType(objectType) || isTypeParameterType(objectType)) {
+			const traitName = isTraitType(objectType) ? objectType.name : this.typeParamConstraints.get(objectType.name);
+			if (traitName && this.traits.get(traitName)?.methods.has(m)) return "method";
+			return "ufcs";
+		}
+		return "ufcs";
+	}
+
+	// Bind a generic function's type parameters from the argument types of a call
+	private inferCallBindings(
+		funcInfo: FunctionInfo,
+		call: FunctionCall,
+		bindings: Map<string, DataType>,
+		conflicts?: { name: string; first: DataType; second: DataType }[],
+	): void {
+		call.arguments.forEach((arg, i) => {
+			const param = arg.name ? funcInfo.parameters.find((p) => p.name === arg.name) : funcInfo.parameters[i];
+			if (!param) return;
+			this.unifyTypes(param.dataType, this.inferExpressionType(arg.value), bindings, conflicts);
+		});
+	}
+
+	// Check a call through a function value (variable or struct field of function type)
+	private checkFunctionValueCall(name: string, fnType: FunctionType, args: (FunctionArgument | Expression)[], line: number): void {
+		const values = args.map((a) => ("value" in a && !("type" in a) ? (a as FunctionArgument) : { value: a as Expression }));
+		if (values.some((a) => a.name)) {
+			this.pushError(`Named arguments can't be used when calling '${name}': it is a function value`, line);
+		}
+		if (values.length !== fnType.params.length) {
+			this.pushError(`'${name}' takes ${fnType.params.length} argument(s), got ${values.length}`, line);
+		}
+		values.forEach((a, i) => {
+			if (fnType.params[i]) this.applyExpectedType(a.value, fnType.params[i], line);
+			this.checkExpression(a.value, line);
+			const want = fnType.params[i];
+			const got = this.inferExpressionType(a.value);
+			if (want && got && !this.typesCompatible(got, want)) {
+				this.pushError(`Type mismatch: argument ${i + 1} to '${name}' should be ${this.typeToString(want)}, got ${this.typeToString(got)}`, line);
+			}
+		});
+	}
+
+	// The function type of a named function used as a value (null for generic or untyped functions)
+	private functionValueType(name: string): FunctionType | null {
+		const info = this.functions.get(name);
+		if (!info || info.imported || (info.typeParameters && info.typeParameters.length > 0)) return null;
+		return { kind: "function", params: info.parameters.map((p) => p.dataType), returnType: info.returnType };
+	}
+
+	private isTopLevelDecl(stmt: Statement): boolean {
+		return this.topLevelDecls.has(stmt);
 	}
 
 	private checkFunctionCall(call: FunctionCall, line: number): void {
@@ -1317,7 +1727,38 @@ export class TypeChecker {
 			return;
 		}
 
+		// Call through a function-typed variable: f(x) where f is R Z(A)
+		const fnVar = this.variables.get(call.name);
+		if (fnVar && isFunctionType(fnVar.dataType)) {
+			(call as any).viaValue = true;
+			this.checkFunctionValueCall(call.name, fnVar.dataType, call.arguments, line);
+			return;
+		}
+		if (fnVar && !this.functions.has(call.name)) {
+			// Calling an untyped value (e.g. an unsafe import): codegen must await
+			(call as any).viaValue = true;
+		}
+
 		const funcInfo = this.functions.get(call.name);
+		// Inside a struct method, a bare with(field = value) copies the current instance (implicit self)
+		if (!funcInfo && call.name === "with" && this.currentStructName) {
+			const structInfo = this.structs.get(this.currentStructName);
+			if (structInfo) {
+				(call as any).selfWith = true;
+				const asMethod: MethodCall = {
+					type: "MethodCall",
+					object: { type: "Identifier", name: "__self", line, column: 0 } as Identifier,
+					method: "with",
+					arguments: call.arguments.filter((a) => !a.name).map((a) => a.value),
+					namedArguments: call.arguments.filter((a) => a.name).map((a) => ({ name: a.name!, value: a.value })),
+					line,
+					column: call.column,
+				};
+				for (const a of asMethod.namedArguments!) this.checkExpression(a.value, line);
+				this.checkStructWith(asMethod, { kind: "struct", name: this.currentStructName }, structInfo, line);
+				return;
+			}
+		}
 		if (!funcInfo) {
 			this.errors.push(`Undeclared function '${call.name}' at line ${line}.`);
 			return;
@@ -1351,37 +1792,13 @@ export class TypeChecker {
 					bindings.set(funcInfo.typeParameters[i].name, call.typeArguments[i]);
 				}
 			} else {
-				// Infer type arguments from call arguments
-				for (let i = 0; i < funcInfo.parameters.length && i < call.arguments.length; i++) {
-					const param = funcInfo.parameters[i];
-					const arg = call.arguments[i];
-					const argType = this.inferExpressionType(arg.value);
-
-					if (!argType) continue;
-
-					// If param type is a type parameter, bind it
-					if (isTypeParameterType(param.dataType)) {
-						const existing = bindings.get(param.dataType.name);
-						if (existing && !this.typesEqual(existing, argType)) {
-							this.errors.push(
-								`Type parameter '${param.dataType.name}' inferred as both ${this.typeToString(existing)} and ${this.typeToString(argType)} at line ${line}.`,
-							);
-						} else {
-							bindings.set(param.dataType.name, argType);
-						}
-					}
-
-					// If param type is T[], and arg is array, bind T to element type
-					if (isArrayType(param.dataType) && isTypeParameterType(param.dataType.elementType) && isArrayType(argType)) {
-						const existing = bindings.get(param.dataType.elementType.name);
-						if (existing && !this.typesEqual(existing, argType.elementType)) {
-							this.errors.push(
-								`Type parameter '${param.dataType.elementType.name}' inferred as both ${this.typeToString(existing)} and ${this.typeToString(argType.elementType)} at line ${line}.`,
-							);
-						} else {
-							bindings.set(param.dataType.elementType.name, argType.elementType);
-						}
-					}
+				// Infer type arguments by matching parameter types against argument types
+				const conflicts: { name: string; first: DataType; second: DataType }[] = [];
+				this.inferCallBindings(funcInfo, call, bindings, conflicts);
+				for (const c of conflicts) {
+					this.errors.push(
+						`Type parameter '${c.name}' inferred as both ${this.typeToString(c.first)} and ${this.typeToString(c.second)} at line ${line}.`,
+					);
 				}
 
 				// Check all type params are bound
@@ -1431,6 +1848,7 @@ export class TypeChecker {
 			}
 			const param = actualParams[i];
 			providedParams.set(param.name, positionalArgs[i].value);
+			this.applyExpectedType(positionalArgs[i].value, param.dataType, line);
 			this.checkExpression(positionalArgs[i].value, line);
 
 			// Type check
@@ -1454,6 +1872,7 @@ export class TypeChecker {
 				continue;
 			}
 			providedParams.set(arg.name!, arg.value);
+			this.applyExpectedType(arg.value, param.dataType, line);
 			this.checkExpression(arg.value, line);
 
 			// Type check
@@ -1500,6 +1919,11 @@ export class TypeChecker {
 				return;
 			}
 
+			// Enums with payloads compare structurally
+			if ((expr.operator === "==" || expr.operator === "!=") && (this.enumHasPayloads(leftType) || this.enumHasPayloads(rightType))) {
+				(expr as any).enumEq = true;
+			}
+
 			// Comparison operators work on same types
 			if (this.isComparisonOperator(expr.operator)) {
 				// Allow comparing same types or numeric types
@@ -1512,6 +1936,20 @@ export class TypeChecker {
 						);
 					}
 				}
+				return;
+			}
+
+			// Array concatenation: a + b
+			if (expr.operator === "+" && leftType && rightType && isArrayType(leftType) && isArrayType(rightType)) {
+				const ok =
+					leftType.isEmpty ||
+					rightType.isEmpty ||
+					this.typesCompatible(rightType.elementType, leftType.elementType) ||
+					this.typesCompatible(leftType.elementType, rightType.elementType);
+				if (!ok) {
+					this.pushError(`Cannot concatenate ${this.typeToString(leftType)} with ${this.typeToString(rightType)}`, line);
+				}
+				(expr as any).arrayConcat = true;
 				return;
 			}
 
@@ -1622,8 +2060,17 @@ export class TypeChecker {
 			for (const arg of expr.arguments) {
 				this.checkExpression(arg, line);
 			}
+			for (const arg of expr.namedArguments ?? []) {
+				this.checkExpression(arg.value, line);
+			}
 
 			const objectType = this.inferExpressionType(expr.object);
+			const dispatch = this.methodDispatch(objectType, expr);
+			if (dispatch) (expr as any).dispatch = dispatch;
+			if (dispatch === "method" && objectType && isStructType(objectType)) (expr as any).dispatchStruct = objectType.name;
+			if (expr.namedArguments && dispatch !== "struct-with") {
+				this.pushError(`Named arguments are only supported by .with(): ${expr.method}(...)`, line);
+			}
 
 			// Validate method exists for strings
 			if (objectType === "string") {
@@ -1679,8 +2126,11 @@ export class TypeChecker {
 			}
 
 			// Validate method exists for arrays
+			else if (objectType && isMapType(objectType)) {
+				this.checkMapMethod(expr, objectType, line);
+			}
 			else if (objectType && isArrayType(objectType)) {
-				const validMethods = ["len", "push", "pop"];
+				const validMethods = ["len", "push", "pop", "with", "without"];
 				if (!validMethods.includes(expr.method)) {
 					// UFCS: Check if there's a function with this name
 					const funcInfo = this.functions.get(expr.method);
@@ -1702,6 +2152,7 @@ export class TypeChecker {
 						if (expr.arguments.length !== 1) {
 							this.errors.push(`Array method 'push' requires exactly 1 argument at line ${line}.`);
 						} else {
+							this.applyExpectedType(expr.arguments[0], objectType.elementType, line);
 							const argType = this.inferExpressionType(expr.arguments[0]);
 							if (argType && !this.typesEqual(argType, objectType.elementType)) {
 								this.errors.push(
@@ -1714,6 +2165,28 @@ export class TypeChecker {
 					// len and pop take no arguments
 					if ((expr.method === "len" || expr.method === "pop") && expr.arguments.length > 0) {
 						this.errors.push(`Array method '${expr.method}' takes no arguments at line ${line}.`);
+					}
+
+					// with(i, v): copy with one element replaced; without(i): copy with one element removed
+					if (expr.method === "with" || expr.method === "without") {
+						const want = expr.method === "with" ? 2 : 1;
+						if (expr.arguments.length !== want) {
+							this.pushError(`Array method '${expr.method}' takes ${want} argument(s): ${expr.method === "with" ? "with(index, value)" : "without(index)"}`, line);
+						} else {
+							const indexType = this.inferExpressionType(expr.arguments[0]);
+							if (indexType && indexType !== "int") {
+								this.pushError(`Array method '${expr.method}' needs an int index, got ${this.typeToString(indexType)}`, line);
+							}
+							if (expr.method === "with") {
+								const valueType = this.inferExpressionType(expr.arguments[1]);
+								if (valueType && !this.typesCompatible(valueType, objectType.elementType)) {
+									this.pushError(
+										`Type mismatch: cannot put ${this.typeToString(valueType)} into ${this.typeToString(objectType)}`,
+										line,
+									);
+								}
+							}
+						}
 					}
 				}
 			}
@@ -1773,7 +2246,9 @@ export class TypeChecker {
 			// Struct methods
 			else if (objectType && isStructType(objectType)) {
 				const structInfo = this.structs.get(objectType.name);
-				if (structInfo) {
+				if (structInfo && expr.method === "with" && !structInfo.methods.has("with")) {
+					this.checkStructWith(expr, objectType, structInfo, line);
+				} else if (structInfo) {
 					const methodInfo = structInfo.methods.get(expr.method);
 					if (methodInfo) {
 						// Create type parameter substitution bindings for generic structs
@@ -1791,12 +2266,13 @@ export class TypeChecker {
 							);
 						} else {
 							for (let i = 0; i < expr.arguments.length; i++) {
-								const argType = this.inferExpressionType(expr.arguments[i]);
 								// Substitute type parameters in method parameter types
 								const paramType =
 									bindings.size > 0
 										? this.substituteTypeParams(methodInfo.parameters[i].dataType, bindings)
 										: methodInfo.parameters[i].dataType;
+								this.applyExpectedTypeAfterCheck(expr.arguments[i], paramType, line);
+								const argType = this.inferExpressionType(expr.arguments[i]);
 								if (argType && !this.typesCompatible(argType, paramType)) {
 									this.errors.push(
 										`Type mismatch at line ${line}: argument ${i + 1} to method '${expr.method}' should be ${this.typeToString(paramType)}, got ${this.typeToString(argType)}.`,
@@ -1805,10 +2281,17 @@ export class TypeChecker {
 							}
 						}
 					} else {
-						// Check UFCS as fallback
-						const funcInfo = this.functions.get(expr.method);
-						if (!funcInfo) {
-							this.errors.push(`Unknown method '${expr.method}' on struct '${objectType.name}' at line ${line}.`);
+						const fnField = structInfo.fields.find((f) => f.name === expr.method && isFunctionType(f.dataType));
+						if (fnField) {
+							// Calling a function stored in a field: obj.onSave(x)
+							(expr as any).fieldCall = true;
+							this.checkFunctionValueCall(`${objectType.name}.${expr.method}`, fnField.dataType as FunctionType, expr.arguments, line);
+						} else {
+							// Check UFCS as fallback
+							const funcInfo = this.functions.get(expr.method);
+							if (!funcInfo) {
+								this.errors.push(`Unknown method '${expr.method}' on struct '${objectType.name}' at line ${line}.`);
+							}
 						}
 					}
 				}
@@ -1827,6 +2310,7 @@ export class TypeChecker {
 							);
 						} else {
 							for (let i = 0; i < expr.arguments.length; i++) {
+								this.applyExpectedTypeAfterCheck(expr.arguments[i], methodInfo.parameters[i].dataType, line);
 								const argType = this.inferExpressionType(expr.arguments[i]);
 								if (argType && !this.typesCompatible(argType, methodInfo.parameters[i].dataType)) {
 									this.errors.push(
@@ -1899,6 +2383,18 @@ export class TypeChecker {
 			}
 			// J objects allow any property access (dynamic keys)
 			// For non-structs/non-J, we trust that the property exists (e.g., imported modules)
+		} else if (expr.type === "JLiteral" && (expr as any).mapType) {
+			const mapType = (expr as any).mapType as MapType;
+			for (const field of expr.fields) {
+				this.checkExpression(field.value, line);
+				const valueType = this.inferExpressionType(field.value);
+				if (valueType && !this.typesCompatible(valueType, mapType.valueType)) {
+					this.pushError(
+						`Type mismatch: map value for key '${field.key}' should be ${this.typeToString(mapType.valueType)}, got ${this.typeToString(valueType)}`,
+						line,
+					);
+				}
+			}
 		} else if (expr.type === "EnumAccess") {
 			// Validate that the enum exists and the variant is valid
 			const variants = this.enums.get(expr.enumName);
@@ -1908,6 +2404,37 @@ export class TypeChecker {
 				this.errors.push(
 					`Unknown variant '${expr.variant}' in enum '${expr.enumName}' at line ${line}. Valid variants: ${variants.join(", ")}.`,
 				);
+			} else {
+				const payload = this.enumInfo.get(expr.enumName)?.payloads[expr.variant];
+				const args = expr.arguments ?? [];
+				for (const arg of args) this.checkExpression(arg, line);
+				if (!payload && expr.arguments) {
+					this.pushError(`Variant '${expr.enumName}.${expr.variant}' carries no values; drop the parentheses`, line);
+				} else if (payload && !expr.arguments) {
+					// Without arguments a payload variant is its constructor: a function value
+					// (Msg.SetName has type Msg Z(s)). Using it as an enum value fails a type check.
+				} else if (payload) {
+					if (payload.length !== args.length) {
+						this.pushError(
+							`Variant '${expr.enumName}.${expr.variant}' takes ${payload.length} value(s), got ${args.length}`,
+							line,
+						);
+					} else {
+						const inferred = this.inferEnumAccessType(expr);
+						const enumType = inferred && isEnumType(inferred) ? inferred : null;
+						const expected = this.variantPayload(enumType ?? expr.enumName, expr.variant) ?? payload;
+						args.forEach((arg, i) => {
+							const argType = this.inferExpressionType(arg);
+							const want = expected[i];
+							if (argType && !isTypeParameterType(want) && !this.typesCompatible(argType, want)) {
+								this.pushError(
+									`Type mismatch: value ${i + 1} of '${expr.enumName}.${expr.variant}' should be ${this.typeToString(want)}, got ${this.typeToString(argType)}`,
+									line,
+								);
+							}
+						});
+					}
+				}
 			}
 		} else if (expr.type === "JLiteral") {
 			for (const field of expr.fields) {
@@ -1915,7 +2442,7 @@ export class TypeChecker {
 				const valueType = this.inferExpressionType(field.value);
 				if (valueType !== null && !this.isValidJValueType(valueType)) {
 					this.errors.push(
-						`Invalid J field value type at line ${line}: field '${field.key}' has type ${this.typeToString(valueType)}. J values must be string, int, float, bool, null, J, or arrays of these types.`,
+						`Invalid J field value type at line ${line}: field '${field.key}' has type ${this.typeToString(valueType)}. J values must be string, int, float, bool, null, enum, J, or arrays of these types.`,
 					);
 				}
 			}
@@ -2082,6 +2609,7 @@ export class TypeChecker {
 				continue;
 			}
 			providedFields.set(arg.name!, arg.value);
+			this.applyExpectedType(arg.value, field.dataType, line);
 			this.checkExpression(arg.value, line);
 
 			// Type check (substitute type params if generic)
@@ -2111,6 +2639,7 @@ export class TypeChecker {
 		if (isPrimitiveType(type)) return true; // s, i, f, b
 		if (isJType(type)) return true; // nested J
 		if (isArrayType(type)) return this.isValidJValueType(type.elementType); // arrays of valid J value types
+		if (isEnumType(type)) return true; // enum values (strings, or tagged objects for payload variants)
 		return false;
 	}
 
@@ -2128,10 +2657,12 @@ export class TypeChecker {
 	}
 
 	// Substitute type parameters with concrete types
-	private substituteTypeParams(type: DataType, bindings: Map<string, DataType>): DataType {
+	// Replace type parameters using `bindings`. In lenient mode unbound parameters are kept as-is.
+	private substituteTypeParams(type: DataType, bindings: Map<string, DataType>, lenient: boolean = false): DataType {
 		if (isTypeParameterType(type)) {
 			const bound = bindings.get(type.name);
 			if (!bound) {
+				if (lenient) return type;
 				throw new Error(`Unbound type parameter '${type.name}'`);
 			}
 			return bound;
@@ -2140,7 +2671,7 @@ export class TypeChecker {
 		if (isArrayType(type)) {
 			return {
 				kind: "array",
-				elementType: this.substituteTypeParams(type.elementType, bindings) as any,
+				elementType: this.substituteTypeParams(type.elementType, bindings, lenient) as any,
 				size: type.size,
 			};
 		}
@@ -2149,7 +2680,31 @@ export class TypeChecker {
 			return {
 				kind: "struct",
 				name: type.name,
-				typeArguments: type.typeArguments.map((t) => this.substituteTypeParams(t, bindings)),
+				typeArguments: type.typeArguments.map((t) => this.substituteTypeParams(t, bindings, lenient)),
+			};
+		}
+
+		if (isEnumType(type) && type.typeArguments) {
+			return {
+				kind: "enum",
+				name: type.name,
+				typeArguments: type.typeArguments.map((t) => this.substituteTypeParams(t, bindings, lenient)),
+			};
+		}
+
+		if (isFunctionType(type)) {
+			return {
+				kind: "function",
+				params: type.params.map((t) => this.substituteTypeParams(t, bindings, lenient)),
+				returnType: type.returnType === "void" ? "void" : this.substituteTypeParams(type.returnType, bindings, lenient),
+			};
+		}
+
+		if (isMapType(type)) {
+			return {
+				kind: "map",
+				keyType: this.substituteTypeParams(type.keyType, bindings, lenient),
+				valueType: this.substituteTypeParams(type.valueType, bindings, lenient),
 			};
 		}
 
@@ -2186,9 +2741,24 @@ export class TypeChecker {
 			}
 			return true;
 		}
-		// Both enums
+		// Both enums (missing type arguments, e.g. Option.None, match any)
 		if (isEnumType(a) && isEnumType(b)) {
-			return a.name === b.name;
+			if (a.name !== b.name) return false;
+			if (a.typeArguments && b.typeArguments) {
+				return a.typeArguments.every((t, i) => this.typesEqual(t, b.typeArguments![i]));
+			}
+			return true;
+		}
+		// Both function types
+		if (isFunctionType(a) && isFunctionType(b)) {
+			if (a.params.length !== b.params.length) return false;
+			if (!a.params.every((t, i) => this.typesEqual(t, b.params[i]))) return false;
+			if (a.returnType === "void" || b.returnType === "void") return a.returnType === b.returnType;
+			return this.typesEqual(a.returnType, b.returnType);
+		}
+		// Both map types
+		if (isMapType(a) && isMapType(b)) {
+			return this.typesEqual(a.keyType, b.keyType) && this.typesEqual(a.valueType, b.valueType);
 		}
 		// Both structs
 		if (isStructType(a) && isStructType(b)) {
@@ -2251,7 +2821,17 @@ export class TypeChecker {
 			return `t${type.elementType[0]}${lenStr}`;
 		}
 		if (isEnumType(type)) {
+			if (type.typeArguments && type.typeArguments.length > 0) {
+				return `${type.name}<${type.typeArguments.map((t) => this.typeToString(t)).join(", ")}>`;
+			}
 			return type.name;
+		}
+		if (isFunctionType(type)) {
+			const ret = type.returnType === "void" ? "" : this.typeToString(type.returnType) + " ";
+			return `${ret}Z(${type.params.map((t) => this.typeToString(t)).join(", ")})`;
+		}
+		if (isMapType(type)) {
+			return `{${this.typeToString(type.keyType)}: ${this.typeToString(type.valueType)}}`;
 		}
 		if (isStructType(type)) {
 			let str = type.name;
@@ -2285,9 +2865,12 @@ export class TypeChecker {
 				return "bool";
 			case "NullLiteral":
 				return null; // Null is compatible with any type
-			case "Identifier":
+			case "Identifier": {
 				const varInfo = this.variables.get(expr.name);
-				return varInfo?.dataType || null;
+				if (varInfo) return varInfo.dataType;
+				// A named function used as a value
+				return this.functionValueType(expr.name);
+			}
 			case "BinaryExpression": {
 				const leftType = this.inferExpressionType(expr.left);
 				const rightType = this.inferExpressionType(expr.right);
@@ -2300,6 +2883,10 @@ export class TypeChecker {
 				// String concatenation
 				if (expr.operator === "+" && leftType === "string" && rightType === "string") {
 					return "string";
+				}
+				// Array concatenation
+				if (expr.operator === "+" && leftType && isArrayType(leftType) && rightType && isArrayType(rightType)) {
+					return leftType.isEmpty ? rightType : { kind: "array", elementType: leftType.elementType };
 				}
 				// If either operand is float, result is float
 				if (leftType === "float" || rightType === "float") {
@@ -2319,6 +2906,16 @@ export class TypeChecker {
 			case "CastExpression":
 				return expr.targetType;
 			case "FunctionCall": {
+				if ((expr as any).selfWith && this.currentStructName) {
+					return { kind: "struct", name: this.currentStructName };
+				}
+				if (expr.name === "with" && this.currentStructName && !this.functions.has("with")) {
+					return { kind: "struct", name: this.currentStructName };
+				}
+				const fnVar = this.variables.get(expr.name);
+				if (fnVar && isFunctionType(fnVar.dataType)) {
+					return fnVar.dataType.returnType === "void" ? null : fnVar.dataType.returnType;
+				}
 				const funcInfo = this.functions.get(expr.name);
 				if (funcInfo && funcInfo.returnType !== "void") {
 					// Handle generic functions - substitute type parameters in return type
@@ -2331,29 +2928,12 @@ export class TypeChecker {
 								bindings.set(funcInfo.typeParameters[i].name, expr.typeArguments[i]);
 							}
 						} else {
-							// Infer type arguments from call arguments
-							for (let i = 0; i < funcInfo.parameters.length && i < expr.arguments.length; i++) {
-								const param = funcInfo.parameters[i];
-								const arg = expr.arguments[i];
-								const argType = this.inferExpressionType(arg.value);
-
-								if (!argType) continue;
-
-								// If param type is a type parameter, bind it
-								if (isTypeParameterType(param.dataType)) {
-									bindings.set(param.dataType.name, argType);
-								}
-
-								// If param type is T[], bind T to element type
-								if (isArrayType(param.dataType) && isTypeParameterType(param.dataType.elementType) && isArrayType(argType)) {
-									bindings.set(param.dataType.elementType.name, argType.elementType);
-								}
-							}
+							this.inferCallBindings(funcInfo, expr, bindings);
 						}
 
 						// Substitute type params in return type
 						if (bindings.size > 0) {
-							return this.substituteTypeParams(funcInfo.returnType, bindings);
+							return this.substituteTypeParams(funcInfo.returnType, bindings, true);
 						}
 					}
 
@@ -2362,6 +2942,7 @@ export class TypeChecker {
 				return null;
 			}
 			case "JLiteral":
+				if ((expr as any).mapType) return (expr as any).mapType as MapType;
 				return { kind: "j" } as JType;
 			case "ArrayLiteral": {
 				// Infer element type from first element, or default to int
@@ -2437,6 +3018,25 @@ export class TypeChecker {
 					}
 				}
 
+				// Map methods
+				if (objectType && isMapType(objectType)) {
+					switch (expr.method) {
+						case "get":
+							return objectType.valueType;
+						case "has":
+						case "del":
+							return "bool";
+						case "len":
+							return "int";
+						case "keys":
+							return { kind: "array", elementType: objectType.keyType as any };
+						case "values":
+							return { kind: "array", elementType: objectType.valueType as any };
+						case "set":
+							return null;
+					}
+				}
+
 				// Array methods
 				if (objectType && isArrayType(objectType)) {
 					if (expr.method === "len") {
@@ -2444,6 +3044,9 @@ export class TypeChecker {
 					}
 					if (expr.method === "pop") {
 						return objectType.elementType;
+					}
+					if (expr.method === "with" || expr.method === "without") {
+						return { kind: "array", elementType: objectType.elementType };
 					}
 					// UFCS: check if there's a function with this name
 					const funcInfo = this.functions.get(expr.method);
@@ -2519,6 +3122,14 @@ export class TypeChecker {
 				if (objectType && isStructType(objectType)) {
 					const structInfo = this.structs.get(objectType.name);
 					if (structInfo) {
+						if (expr.method === "with" && !structInfo.methods.has("with")) {
+							return objectType;
+						}
+						const fnField = structInfo.fields.find((f) => f.name === expr.method && isFunctionType(f.dataType));
+						if (fnField && !structInfo.methods.has(expr.method)) {
+							const ret = (fnField.dataType as FunctionType).returnType;
+							return ret === "void" ? null : ret;
+						}
 						const methodInfo = structInfo.methods.get(expr.method);
 						if (methodInfo && methodInfo.returnType !== "void") {
 							// Substitute type parameters for generic structs
@@ -2633,11 +3244,7 @@ export class TypeChecker {
 				return null;
 			}
 			case "EnumAccess":
-				// Return the enum type
-				if (this.enums.has(expr.enumName)) {
-					return { kind: "enum", name: expr.enumName };
-				}
-				return null;
+				return this.inferEnumAccessType(expr);
 			case "StructInstantiation":
 				// Return the struct type with type arguments
 				if (this.structs.has(expr.structName)) {

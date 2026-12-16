@@ -87,7 +87,12 @@ import {
 	TraitDeclaration,
 	TraitMethodSignature,
 	ImportKind,
+	FunctionType,
+	MapType,
 } from "./ast.js";
+
+// Single-letter primitive type names, as they appear inside type arguments: Stack<i>, Z(s, i)
+const PRIMITIVE_IDENT_TYPES: Record<string, PrimitiveType> = { s: "string", i: "int", f: "float", b: "bool" };
 
 // Parser security limits
 const MAX_PARSER_DEPTH = 500; // Maximum nesting depth for expressions and statements
@@ -206,34 +211,17 @@ export class Parser {
 			return this.parseExportedDeclaration();
 		}
 
-		// Function declaration with return type: i Z funcName(...) or i[] Z funcName(...)
-		if (this.isTypeToken(token.type)) {
-			// Check if this is a function declaration by looking ahead
-			if (this.peekNext()?.type === TokenType.FUNC) {
-				// Simple type return: i Z
-				return this.parseFunctionDeclaration();
-			}
-			if (this.peekNext()?.type === TokenType.LBRACKET) {
-				// Could be array return type or array variable declaration
-				// Look ahead past the [] to see if Z follows
-				let lookAhead = 2; // skip type and [
-				if (this.tokens[this.pos + lookAhead]?.type === TokenType.NUMBER_LITERAL) {
-					lookAhead++; // skip optional size
-				}
-				if (this.tokens[this.pos + lookAhead]?.type === TokenType.RBRACKET) {
-					lookAhead++; // skip ]
-					if (this.tokens[this.pos + lookAhead]?.type === TokenType.FUNC) {
-						// This is a function with array return type
-						return this.parseFunctionDeclaration();
-					}
-				}
-			}
-			// Otherwise it's a variable declaration
+		// Typed declaration: <Type>#name = ..., <Type>~name = ..., or <Type> Z name(...)
+		const declKind = this.typedDeclarationKind(0);
+		if (declKind === "variable") {
 			return this.parseVariableDeclaration();
+		}
+		if (declKind === "function") {
+			return this.parseFunctionDeclaration();
 		}
 
 		// Function declaration without return type (void): Z funcName(...)
-		if (token.type === TokenType.FUNC) {
+		if (token.type === TokenType.FUNC && this.peekNext()?.type === TokenType.IDENTIFIER) {
 			return this.parseFunctionDeclaration();
 		}
 
@@ -253,179 +241,8 @@ export class Parser {
 		}
 
 		// Generic function declaration: <T> ReturnType Z funcName(...) or <T> Z funcName(...)
-		if (token.type === TokenType.LT) {
-			// Lookahead to check if this is a generic function: <TypeParams> ... Z
-			// Scan manually without modifying state
-			let lookAhead = 1; // start after <
-			let depth = 1; // track < > nesting
-
-			// Scan past type parameter list
-			while (lookAhead < this.tokens.length && depth > 0) {
-				const t = this.tokens[this.pos + lookAhead];
-				if (t.type === TokenType.LT) depth++;
-				else if (t.type === TokenType.GT) depth--;
-				lookAhead++;
-			}
-
-			// After closing >, check what follows
-			// Skip newlines
-			while (
-				lookAhead < this.tokens.length &&
-				(this.tokens[this.pos + lookAhead].type === TokenType.NEWLINE ||
-					this.tokens[this.pos + lookAhead].value === "\n")
-			) {
-				lookAhead++;
-			}
-
-			const afterTypeParams = this.tokens[this.pos + lookAhead];
-			if (afterTypeParams) {
-				// Could be: <T> Z funcName, <T> i Z funcName, <T> T Z funcName, <T> SomeStruct Z funcName, etc.
-				const isVoidFunc = afterTypeParams.type === TokenType.FUNC;
-				const isTypeToken = this.isTypeToken(afterTypeParams.type);
-				// Accept any identifier as potential return type (could be type param, struct, or enum)
-				const isIdentifier = afterTypeParams.type === TokenType.IDENTIFIER;
-
-				if (isVoidFunc || isTypeToken || isIdentifier) {
-					// This is a generic function declaration
-					return this.parseFunctionDeclaration();
-				}
-			}
-		}
-
-		// Enum type variable declaration: Color#c = Color.Red or Color[]#colors = [...]
-		// Or enum return type for function: Color Z getColor() or Color[] Z getColors()
-		if (token.type === TokenType.IDENTIFIER && this.enumNames.has(token.value)) {
-			const nextToken = this.peekNext();
-			if (nextToken?.type === TokenType.IMMUTABLE || nextToken?.type === TokenType.MUTABLE) {
-				return this.parseEnumVariableDeclaration();
-			}
-			// Check for array of enum: Color[]#colors vs Color[] Z getColors()
-			if (nextToken?.type === TokenType.LBRACKET) {
-				// Look ahead past the [] to see if it's a variable or function
-				let lookAhead = 2;
-				if (this.tokens[this.pos + lookAhead]?.type === TokenType.NUMBER_LITERAL) {
-					lookAhead++;
-				}
-				if (this.tokens[this.pos + lookAhead]?.type === TokenType.RBRACKET) {
-					lookAhead++;
-					lookAhead = this.skipArrayBracketsLookahead(lookAhead);
-					const afterBracket = this.tokens[this.pos + lookAhead]?.type;
-					if (afterBracket === TokenType.FUNC) {
-						return this.parseFunctionDeclaration();
-					}
-				}
-				return this.parseEnumVariableDeclaration();
-			}
-			// Could be enum return type for function: Color Z getColor()
-			if (nextToken?.type === TokenType.FUNC) {
-				return this.parseFunctionDeclaration();
-			}
-		}
-
-		// Struct type variable declaration: Person#p = Person(...) or Person[]#people = [...]
-		// Or generic struct: Stack<T>#s = Stack<T>([...])
-		// Or struct return type for function: Person Z createPerson() or Person[] Z getPoints()
-		if (token.type === TokenType.IDENTIFIER && this.structNames.has(token.value)) {
-			const nextToken = this.peekNext();
-			if (nextToken?.type === TokenType.IMMUTABLE || nextToken?.type === TokenType.MUTABLE) {
-				return this.parseStructVariableDeclaration();
-			}
-			// Check for generic struct variable: StructName<Type>#var
-			if (nextToken?.type === TokenType.LT) {
-				// Lookahead to check if this is StructName<Type>#var
-				let lookAhead = 2; // skip struct name and <
-				let depth = 1; // track < > nesting
-				while (lookAhead < this.tokens.length && depth > 0) {
-					const t = this.tokens[this.pos + lookAhead];
-					if (t.type === TokenType.LT) depth++;
-					else if (t.type === TokenType.GT) depth--;
-					lookAhead++;
-				}
-				// After closing >, check if followed by # or ~
-				const afterTypeArgs = this.tokens[this.pos + lookAhead]?.type;
-				if (afterTypeArgs === TokenType.IMMUTABLE || afterTypeArgs === TokenType.MUTABLE) {
-					return this.parseStructVariableDeclaration();
-				}
-			}
-			// Check for array of struct: Person[]#people vs Person[] Z getPoints()
-			if (nextToken?.type === TokenType.LBRACKET) {
-				// Look ahead past the [] to see if it's a variable or function
-				let lookAhead = 2;
-				if (this.tokens[this.pos + lookAhead]?.type === TokenType.NUMBER_LITERAL) {
-					lookAhead++;
-				}
-				if (this.tokens[this.pos + lookAhead]?.type === TokenType.RBRACKET) {
-					lookAhead++;
-					lookAhead = this.skipArrayBracketsLookahead(lookAhead);
-					const afterBracket = this.tokens[this.pos + lookAhead]?.type;
-					if (afterBracket === TokenType.FUNC) {
-						return this.parseFunctionDeclaration();
-					}
-				}
-				return this.parseStructVariableDeclaration();
-			}
-			// Could be struct return type for function: Person Z createPerson()
-			if (nextToken?.type === TokenType.FUNC) {
-				return this.parseFunctionDeclaration();
-			}
-		}
-
-		// Trait type variable declaration: Printable#p = ... or Printable[]#items = [...]
-		// Or trait return type for function: Printable Z getItem() or Printable[] Z getItems()
-		if (token.type === TokenType.IDENTIFIER && this.traitNames.has(token.value)) {
-			const nextToken = this.peekNext();
-			if (nextToken?.type === TokenType.IMMUTABLE || nextToken?.type === TokenType.MUTABLE) {
-				return this.parseTraitVariableDeclaration();
-			}
-			// Check for array of trait: Printable[]#items vs Printable[] Z getItems()
-			if (nextToken?.type === TokenType.LBRACKET) {
-				let lookAhead = 2;
-				if (this.tokens[this.pos + lookAhead]?.type === TokenType.NUMBER_LITERAL) {
-					lookAhead++;
-				}
-				if (this.tokens[this.pos + lookAhead]?.type === TokenType.RBRACKET) {
-					lookAhead++;
-					lookAhead = this.skipArrayBracketsLookahead(lookAhead);
-					const afterBracket = this.tokens[this.pos + lookAhead]?.type;
-					if (afterBracket === TokenType.FUNC) {
-						return this.parseFunctionDeclaration();
-					}
-				}
-				return this.parseTraitVariableDeclaration();
-			}
-			// Could be trait return type for function: Printable Z getItem()
-			if (nextToken?.type === TokenType.FUNC) {
-				return this.parseFunctionDeclaration();
-			}
-		}
-
-		// J type variable declaration: J#config = { ... } or J Z getConfig() or J[]#configs = [...]
-		// Or J return type for function: J Z getConfig() or J[] Z getConfigs()
-		if (token.type === TokenType.TYPE_J) {
-			const nextToken = this.peekNext();
-			if (nextToken?.type === TokenType.IMMUTABLE || nextToken?.type === TokenType.MUTABLE) {
-				return this.parseVariableDeclaration();
-			}
-			// Check for array of J: J[]#configs vs J[] Z getConfigs()
-			if (nextToken?.type === TokenType.LBRACKET) {
-				// Look ahead past the [] to see if it's a variable or function
-				let lookAhead = 2;
-				if (this.tokens[this.pos + lookAhead]?.type === TokenType.NUMBER_LITERAL) {
-					lookAhead++;
-				}
-				if (this.tokens[this.pos + lookAhead]?.type === TokenType.RBRACKET) {
-					lookAhead++;
-					lookAhead = this.skipArrayBracketsLookahead(lookAhead);
-					const afterBracket = this.tokens[this.pos + lookAhead]?.type;
-					if (afterBracket === TokenType.FUNC) {
-						return this.parseFunctionDeclaration();
-					}
-				}
-				return this.parseVariableDeclaration();
-			}
-			if (nextToken?.type === TokenType.FUNC) {
-				return this.parseFunctionDeclaration();
-			}
+		if (token.type === TokenType.LT && this.isGenericFunctionStart()) {
+			return this.parseFunctionDeclaration();
 		}
 
 		// Print statement: print(expr)
@@ -452,7 +269,7 @@ export class Parser {
 		if (token.type === TokenType.IF) {
 			// Look ahead to see if there's a ( immediately after ?
 			if (this.peekNext()?.type === TokenType.LPAREN) {
-				return this.parseIfStatement();
+				return this.flattenIf(this.parseIfStatement());
 			} else {
 				// No parenthesis = try statement
 				return this.parseTryStatement();
@@ -631,238 +448,43 @@ export class Parser {
 		};
 	}
 
-	// Parse exported declaration: -> before function, variable, enum, or struct
+	// Parse exported declaration: -> before function, variable, enum, struct, or trait
 	private parseExportedDeclaration(): VariableDeclaration | FunctionDeclaration | EnumDeclaration | StructDeclaration | TraitDeclaration {
 		const exportToken = this.advance(); // consume ->
-
-		// Next must be a type token (for variable or function with return type), Z (for void function),
-		// E (for enum declaration), S (for struct declaration), or enum/struct name (for variable/function)
 		const nextToken = this.peek();
 
-		// Enum declaration: ->E EnumName ...
 		if (nextToken.type === TokenType.ENUM) {
 			return this.parseEnumDeclaration(true);
 		}
-
-		// Struct declaration: ->S StructName ...
 		if (nextToken.type === TokenType.STRUCT) {
 			return this.parseStructDeclaration(true);
 		}
-
-		// Trait declaration: ->ZZ TraitName ...
 		if (nextToken.type === TokenType.TRAIT) {
 			return this.parseTraitDeclaration(true);
 		}
-
-		// Trait type variable or function: ->Printable#p or ->Printable Z getItem()
-		if (nextToken.type === TokenType.IDENTIFIER && this.traitNames.has(nextToken.value)) {
-			const peekNextToken = this.peekNext();
-			if (peekNextToken?.type === TokenType.IMMUTABLE || peekNextToken?.type === TokenType.MUTABLE) {
-				return this.parseTraitVariableDeclaration(true);
-			}
-			if (peekNextToken?.type === TokenType.LBRACKET) {
-				let lookAhead = 2;
-				if (this.tokens[this.pos + lookAhead]?.type === TokenType.NUMBER_LITERAL) {
-					lookAhead++;
-				}
-				if (this.tokens[this.pos + lookAhead]?.type === TokenType.RBRACKET) {
-					lookAhead++;
-					lookAhead = this.skipArrayBracketsLookahead(lookAhead);
-					const afterBracket = this.tokens[this.pos + lookAhead]?.type;
-					if (afterBracket === TokenType.FUNC) {
-						return this.parseFunctionDeclaration(true);
-					}
-				}
-				return this.parseTraitVariableDeclaration(true);
-			}
-			if (peekNextToken?.type === TokenType.FUNC) {
-				return this.parseFunctionDeclaration(true);
-			}
+		// Generic function: -><T> R Z name(...)
+		if (nextToken.type === TokenType.LT) {
+			return this.parseFunctionDeclaration(true);
 		}
-
-		// Enum type variable or function: ->Color#c or ->Color Z getColor() or ->Color[]#colors or ->Color[] Z getColors()
-		if (nextToken.type === TokenType.IDENTIFIER && this.enumNames.has(nextToken.value)) {
-			const peekNextToken = this.peekNext();
-			if (peekNextToken?.type === TokenType.IMMUTABLE || peekNextToken?.type === TokenType.MUTABLE) {
-				return this.parseEnumVariableDeclaration(true);
-			}
-			// Check for array of enum: Color[]#colors vs Color[] Z getColors()
-			if (peekNextToken?.type === TokenType.LBRACKET) {
-				// Look ahead past the [] to see if it's a variable or function
-				let lookAhead = 2;
-				if (this.tokens[this.pos + lookAhead]?.type === TokenType.NUMBER_LITERAL) {
-					lookAhead++;
-				}
-				if (this.tokens[this.pos + lookAhead]?.type === TokenType.RBRACKET) {
-					lookAhead++;
-					lookAhead = this.skipArrayBracketsLookahead(lookAhead);
-					const afterBracket = this.tokens[this.pos + lookAhead]?.type;
-					if (afterBracket === TokenType.FUNC) {
-						return this.parseFunctionDeclaration(true);
-					}
-				}
-				return this.parseEnumVariableDeclaration(true);
-			}
-			if (peekNextToken?.type === TokenType.FUNC) {
-				return this.parseFunctionDeclaration(true);
-			}
+		// Void function: ->Z name(...)
+		if (nextToken.type === TokenType.FUNC && this.peekNext()?.type === TokenType.IDENTIFIER) {
+			return this.parseFunctionDeclaration(true);
 		}
-
-		// Struct type variable or function: ->Person#p or ->Person Z createPerson() or ->Person[]#people or ->Person[] Z getPeople()
-		if (nextToken.type === TokenType.IDENTIFIER && this.structNames.has(nextToken.value)) {
-			const peekNextToken = this.peekNext();
-			if (peekNextToken?.type === TokenType.IMMUTABLE || peekNextToken?.type === TokenType.MUTABLE) {
-				return this.parseStructVariableDeclaration(true);
-			}
-			// Check for array of struct: Person[]#people vs Person[] Z getPeople()
-			if (peekNextToken?.type === TokenType.LBRACKET) {
-				// Look ahead past the [] to see if it's a variable or function
-				let lookAhead = 2;
-				if (this.tokens[this.pos + lookAhead]?.type === TokenType.NUMBER_LITERAL) {
-					lookAhead++;
-				}
-				if (this.tokens[this.pos + lookAhead]?.type === TokenType.RBRACKET) {
-					lookAhead++;
-					lookAhead = this.skipArrayBracketsLookahead(lookAhead);
-					const afterBracket = this.tokens[this.pos + lookAhead]?.type;
-					if (afterBracket === TokenType.FUNC) {
-						return this.parseFunctionDeclaration(true);
-					}
-				}
-				return this.parseStructVariableDeclaration(true);
-			}
-			if (peekNextToken?.type === TokenType.FUNC) {
-				return this.parseFunctionDeclaration(true);
-			}
-		}
-
-		// J type variable or function: ->J#config or ->J Z getConfig() or ->J[]#configs or ->J[] Z getConfigs()
-		if (nextToken.type === TokenType.TYPE_J) {
-			const peekNextToken = this.peekNext();
-			if (peekNextToken?.type === TokenType.IMMUTABLE || peekNextToken?.type === TokenType.MUTABLE) {
-				return this.parseVariableDeclaration(true);
-			}
-			// Check for array of J: J[]#configs vs J[] Z getConfigs()
-			if (peekNextToken?.type === TokenType.LBRACKET) {
-				// Look ahead past the [] to see if it's a variable or function
-				let lookAhead = 2;
-				if (this.tokens[this.pos + lookAhead]?.type === TokenType.NUMBER_LITERAL) {
-					lookAhead++;
-				}
-				if (this.tokens[this.pos + lookAhead]?.type === TokenType.RBRACKET) {
-					lookAhead++;
-					lookAhead = this.skipArrayBracketsLookahead(lookAhead);
-					const afterBracket = this.tokens[this.pos + lookAhead]?.type;
-					if (afterBracket === TokenType.FUNC) {
-						return this.parseFunctionDeclaration(true);
-					}
-				}
-				return this.parseVariableDeclaration(true);
-			}
-			if (peekNextToken?.type === TokenType.FUNC) {
-				return this.parseFunctionDeclaration(true);
-			}
-		}
-
-		if (this.isTypeToken(nextToken.type)) {
-			// Could be variable declaration or function with return type
-			if (this.peekNext()?.type === TokenType.FUNC) {
-				return this.parseFunctionDeclaration(true);
-			}
-			// Check for array return type
-			if (this.peekNext()?.type === TokenType.LBRACKET) {
-				let lookAhead = 2;
-				if (this.tokens[this.pos + lookAhead]?.type === TokenType.NUMBER_LITERAL) {
-					lookAhead++;
-				}
-				if (this.tokens[this.pos + lookAhead]?.type === TokenType.RBRACKET) {
-					lookAhead++;
-					lookAhead = this.skipArrayBracketsLookahead(lookAhead);
-					if (this.tokens[this.pos + lookAhead]?.type === TokenType.FUNC) {
-						return this.parseFunctionDeclaration(true);
-					}
-				}
-			}
-			// Variable declaration
+		const declKind = this.typedDeclarationKind(0);
+		if (declKind === "variable") {
 			return this.parseVariableDeclaration(true);
 		}
-
-		if (nextToken.type === TokenType.FUNC) {
-			// Void function
+		if (declKind === "function") {
 			return this.parseFunctionDeclaration(true);
 		}
 
-		throw new Error(`Expected variable or function declaration after -> at line ${exportToken.line}`);
+		throw new ZZError(`Expected variable or function declaration after ->`, exportToken.line, exportToken.column);
 	}
 
+	// Parse a typed variable declaration: <Type>#name = value or <Type>~name = value
 	private parseVariableDeclaration(exported: boolean = false): VariableDeclaration {
-		const typeToken = this.advance();
-		let dataType: DataType;
-
-		// Check for J type or J array: J#config or J[]#configs
-		if (typeToken.type === TokenType.TYPE_J) {
-			if (this.peek().type === TokenType.LBRACKET) {
-				this.advance(); // consume [
-				let size: number | undefined;
-				if (this.peek().type === TokenType.NUMBER_LITERAL) {
-					const sizeToken = this.advance();
-					size = parseInt(sizeToken.value, 10);
-				}
-				this.expect([TokenType.RBRACKET]);
-				dataType = { kind: "array", elementType: { kind: "j" }, size };
-				dataType = this.wrapInArrayLayers(dataType);
-			} else {
-				dataType = { kind: "j" } as JType;
-			}
-		}
-		// Check for tuple type or tuple array: ti5#t or ti5[]#tuples
-		else if (this.isTupleTypeToken(typeToken.type)) {
-			const tupleElementType = this.tupleTokenToElementType(typeToken);
-			const tupleLength = typeToken.tupleLength === "N" ? undefined : parseInt(typeToken.tupleLength!, 10);
-			const tupleType: TupleType = {
-				kind: "tuple",
-				elementType: tupleElementType,
-				length: tupleLength,
-			};
-
-			// Check for array of tuples: ti3[]#coords
-			if (this.peek().type === TokenType.LBRACKET) {
-				this.advance(); // consume [
-				let size: number | undefined;
-				if (this.peek().type === TokenType.NUMBER_LITERAL) {
-					const sizeToken = this.advance();
-					size = parseInt(sizeToken.value, 10);
-				}
-				this.expect([TokenType.RBRACKET]);
-				dataType = { kind: "array", elementType: tupleType, size };
-				dataType = this.wrapInArrayLayers(dataType);
-			} else {
-				dataType = tupleType;
-			}
-		} else {
-			dataType = this.tokenToDataType(typeToken.type);
-
-			// Check for array type: i[], i[5], s[], etc.
-			if (this.peek().type === TokenType.LBRACKET) {
-				this.advance(); // consume [
-				let size: number | undefined;
-
-				// Check for optional size
-				if (this.peek().type === TokenType.NUMBER_LITERAL) {
-					const sizeToken = this.advance();
-					size = parseInt(sizeToken.value, 10);
-				}
-
-				this.expect([TokenType.RBRACKET]);
-
-				dataType = {
-					kind: "array",
-					elementType: this.tokenToDataType(typeToken.type),
-					size,
-				};
-				dataType = this.wrapInArrayLayers(dataType);
-			}
-		}
+		const startToken = this.peek();
+		const dataType = this.parseType();
 
 		const mutabilityToken = this.expect([TokenType.IMMUTABLE, TokenType.MUTABLE]);
 		const mutability: Mutability = mutabilityToken.type === TokenType.IMMUTABLE ? "immutable" : "mutable";
@@ -871,6 +493,7 @@ export class Parser {
 		const name = nameToken.value;
 
 		this.expect([TokenType.EQUALS]);
+		this.skipNewlines();
 
 		const value = this.parseExpression();
 
@@ -883,8 +506,8 @@ export class Parser {
 			name,
 			value,
 			exported,
-			line: typeToken.line,
-			column: typeToken.column,
+			line: startToken.line,
+			column: startToken.column,
 		};
 	}
 
@@ -1140,43 +763,47 @@ export class Parser {
 		}
 	}
 
-	private parseIfStatement(): IfStatement {
+	// If statement: ?(cond) ... :?(cond) ... : ... ;
+	// Each branch may end with a bare expression; when every branch (including an else) does,
+	// the if can be used as a value (see ifToMatchExpression).
+	private parseIfStatement(asExpression: boolean = false): IfStatement {
 		const ifToken = this.advance(); // consume ?
 
 		this.expect([TokenType.LPAREN]);
 		const condition = this.parseExpression();
 		this.expect([TokenType.RPAREN]);
-
 		this.skipNewlines();
 
-		const ifBody = this.parseBlockUntilElseOrEnd();
-		const ifBranch: IfBranch = { condition, body: ifBody };
+		const isBranchEnd = () =>
+			this.peek().type === TokenType.SEMICOLON || this.peek().type === TokenType.ELSE_IF || this.peek().type === TokenType.ELSE;
+
+		const first = this.parseBodyItems(isBranchEnd);
+		const ifBranch: IfBranch = { condition, body: first.body, resultExpression: first.result ?? undefined };
 
 		const elseIfBranches: IfBranch[] = [];
 		let elseBranch: Statement[] | null = null;
+		let elseResult: Expression | undefined;
 
-		// Parse :? (else-if) branches
 		while (this.peek().type === TokenType.ELSE_IF) {
 			this.advance(); // consume :?
-
 			this.expect([TokenType.LPAREN]);
 			const elseIfCondition = this.parseExpression();
 			this.expect([TokenType.RPAREN]);
-
 			this.skipNewlines();
-
-			const elseIfBody = this.parseBlockUntilElseOrEnd();
-			elseIfBranches.push({ condition: elseIfCondition, body: elseIfBody });
+			const items = this.parseBodyItems(isBranchEnd);
+			elseIfBranches.push({ condition: elseIfCondition, body: items.body, resultExpression: items.result ?? undefined });
 		}
 
-		// Parse : (else) branch
 		if (this.peek().type === TokenType.ELSE) {
 			this.advance(); // consume :
 			this.skipNewlines();
-			elseBranch = this.parseBlock();
-		} else {
-			// No else, just expect ;
-			this.expect([TokenType.SEMICOLON]);
+			const items = this.parseBodyItems(() => this.peek().type === TokenType.SEMICOLON);
+			elseBranch = items.body;
+			elseResult = items.result ?? undefined;
+		}
+
+		this.expect([TokenType.SEMICOLON]);
+		if (!asExpression) {
 			this.skipNewlines();
 		}
 
@@ -1185,9 +812,189 @@ export class Parser {
 			ifBranch,
 			elseIfBranches,
 			elseBranch,
+			elseResult,
 			line: ifToken.line,
 			column: ifToken.column,
 		};
+	}
+
+	// An if whose every branch (including a required else) ends with a value becomes a match
+	// expression: ??(true) | _ & cond1 => v1 | _ & cond2 => v2 | _ => v3 ;
+	// Returns null when the if can't produce a value.
+	private ifToMatchExpression(stmt: IfStatement): MatchExpression | null {
+		const branches = [stmt.ifBranch, ...stmt.elseIfBranches];
+		if (stmt.elseBranch === null || stmt.elseResult === undefined) return null;
+		if (branches.some((b) => b.resultExpression === undefined)) return null;
+
+		const arms: MatchArm[] = branches.map((b) => ({
+			pattern: { kind: "wildcard" } as WildcardPattern,
+			guard: b.condition,
+			body: b.body,
+			resultExpression: b.resultExpression,
+			line: stmt.line,
+			column: stmt.column,
+		}));
+		arms.push({
+			pattern: { kind: "wildcard" } as WildcardPattern,
+			body: stmt.elseBranch,
+			resultExpression: stmt.elseResult,
+			line: stmt.line,
+			column: stmt.column,
+		});
+
+		const match: MatchExpression = {
+			type: "MatchExpression",
+			value: { type: "BoolLiteral", value: true, line: stmt.line, column: stmt.column } as BoolLiteral,
+			arms,
+			fromIf: true,
+			line: stmt.line,
+			column: stmt.column,
+		};
+		// Keep the original statement so it can be emitted as a plain if when no value is needed
+		(match as any).ifStatement = stmt;
+		return match;
+	}
+
+	// An if used as a statement: each branch's trailing value is just its last statement
+	private flattenIf(stmt: IfStatement): IfStatement {
+		const flatten = (body: Statement[], result: Expression | undefined): Statement[] =>
+			result ? [...body, this.resultToStatement(result)] : body;
+		return {
+			...stmt,
+			ifBranch: { condition: stmt.ifBranch.condition, body: flatten(stmt.ifBranch.body, stmt.ifBranch.resultExpression) },
+			elseIfBranches: stmt.elseIfBranches.map((b) => ({ condition: b.condition, body: flatten(b.body, b.resultExpression) })),
+			elseBranch: stmt.elseBranch ? flatten(stmt.elseBranch, stmt.elseResult) : null,
+			elseResult: undefined,
+		};
+	}
+
+	// Turn a block's trailing value back into a statement (when the block's value is unused)
+	private resultToStatement(expr: Expression): Statement {
+		if (expr.type === "MatchExpression" && (expr as any).ifStatement) {
+			return this.flattenIf((expr as any).ifStatement as IfStatement);
+		}
+		return {
+			type: "ExpressionStatement",
+			expression: expr,
+			line: expr.line,
+			column: expr.column,
+		};
+	}
+
+	// Parse the items of a block until isEnd() is true. The last item may be a bare expression,
+	// returned as `result` (the block's value); earlier bare expressions become statements.
+	// Also handles index/field assignment (a[i] = v, a.b = v) anywhere in a block.
+	private parseBodyItems(isEnd: () => boolean): { body: Statement[]; result: Expression | null } {
+		const body: Statement[] = [];
+		let result: Expression | null = null;
+
+		while (!this.isAtEnd()) {
+			this.skipNewlines();
+			if (this.isAtEnd() || isEnd()) break;
+
+			if (result) {
+				body.push(this.resultToStatement(result));
+				result = null;
+			}
+
+			const token = this.peek();
+
+			if (token.type === TokenType.IF && this.peekNext()?.type === TokenType.LPAREN) {
+				const ifStmt = this.parseIfStatement();
+				const asValue = isEnd() ? this.ifToMatchExpression(ifStmt) : null;
+				if (asValue) {
+					result = asValue;
+				} else {
+					body.push(this.flattenIf(ifStmt));
+				}
+				continue;
+			}
+
+			if (this.looksLikeStatement()) {
+				body.push(this.parseStatement());
+				continue;
+			}
+
+			const expr = this.parseExpression();
+
+			// Index / field assignment: arr[0] = value, obj.field = value
+			if (this.peek().type === TokenType.EQUALS && (expr.type === "IndexAccess" || expr.type === "MemberExpression")) {
+				this.advance(); // consume =
+				this.skipNewlines();
+				const value = this.parseExpression();
+				this.expectEndOfStatement();
+				if (expr.type === "IndexAccess") {
+					body.push({
+						type: "IndexAssignment",
+						array: expr.array,
+						index: expr.index,
+						value,
+						line: token.line,
+						column: token.column,
+					});
+				} else {
+					body.push({
+						type: "FieldAssignment",
+						object: expr.object,
+						field: expr.property,
+						value,
+						line: token.line,
+						column: token.column,
+					} as FieldAssignment);
+				}
+				continue;
+			}
+
+			if (!isEnd() && this.peek().type !== TokenType.NEWLINE && !this.isAtEnd()) {
+				throw new ZZError(`Expected end of statement`, this.peek().line, this.peek().column);
+			}
+			result = expr; // tentatively this block's value
+		}
+
+		return { body, result };
+	}
+
+	// Does the current token start a statement (rather than an expression)?
+	private looksLikeStatement(): boolean {
+		const token = this.peek();
+		const nextType = this.peekNext()?.type;
+
+		switch (token.type) {
+			case TokenType.PRINT:
+			case TokenType.ERROR:
+			case TokenType.WHILE:
+			case TokenType.IF:
+			case TokenType.FUNC:
+			case TokenType.THROW:
+			case TokenType.BREAK:
+			case TokenType.CONTINUE:
+			case TokenType.SPAWN:
+			case TokenType.JS_BLOCK:
+			case TokenType.ENUM:
+			case TokenType.STRUCT:
+			case TokenType.TRAIT:
+			case TokenType.IMPORT:
+			case TokenType.IMPORT_UNSAFE:
+			case TokenType.EXPORT:
+			case TokenType.COMPTIME_FUNC:
+				return true;
+		}
+
+		if (token.type === TokenType.LT && this.isGenericFunctionStart()) return true;
+		if (this.typedDeclarationKind(0) !== null) return true;
+
+		if (token.type === TokenType.IDENTIFIER) {
+			if (
+				nextType === TokenType.EQUALS ||
+				nextType === TokenType.PLUS_PLUS ||
+				nextType === TokenType.MINUS_MINUS ||
+				this.isCompoundAssignmentToken(nextType)
+			) {
+				return true;
+			}
+		}
+
+		return false;
 	}
 
 	private parseTryStatement(): TryStatement {
@@ -1234,7 +1041,7 @@ export class Parser {
 		};
 	}
 
-	private parseMatchExpression(): MatchExpression {
+	private parseMatchExpression(asExpression: boolean = false): MatchExpression {
 		const matchToken = this.advance(); // consume ??
 
 		this.expect([TokenType.LPAREN]);
@@ -1249,7 +1056,9 @@ export class Parser {
 		}
 
 		this.expect([TokenType.SEMICOLON]);
-		this.skipNewlines();
+		if (!asExpression) {
+			this.skipNewlines();
+		}
 
 		return {
 			type: "MatchExpression",
@@ -1277,64 +1086,13 @@ export class Parser {
 		this.skipNewlines();
 
 		// Parse body until next | or ;
-		const body: Statement[] = [];
-		let resultExpression: Expression | undefined;
-
-		while (this.peek().type !== TokenType.PIPE && this.peek().type !== TokenType.SEMICOLON && !this.isAtEnd()) {
-			this.skipNewlines();
-			if (this.peek().type === TokenType.PIPE || this.peek().type === TokenType.SEMICOLON) break;
-
-			const token = this.peek();
-			const nextType = this.peekNext()?.type;
-
-			// Check if this looks like a statement
-			const isStatement =
-				(this.isTypeToken(token.type) && nextType !== TokenType.FUNC) ||
-				token.type === TokenType.PRINT ||
-				token.type === TokenType.ERROR ||
-				token.type === TokenType.WHILE ||
-				token.type === TokenType.IF ||
-				token.type === TokenType.MATCH ||
-				token.type === TokenType.FUNC ||
-				token.type === TokenType.BREAK ||
-				token.type === TokenType.CONTINUE ||
-				token.type === TokenType.THROW ||
-				token.type === TokenType.JS_BLOCK ||
-				(token.type === TokenType.IDENTIFIER && nextType === TokenType.EQUALS) ||
-				(token.type === TokenType.IDENTIFIER &&
-					(nextType === TokenType.PLUS_PLUS || nextType === TokenType.MINUS_MINUS)) ||
-				(token.type === TokenType.IDENTIFIER && this.isCompoundAssignmentToken(nextType)) ||
-				(token.type === TokenType.IDENTIFIER && this.enumNames.has(token.value) && nextType === TokenType.IMMUTABLE) ||
-				(token.type === TokenType.IDENTIFIER && this.structNames.has(token.value) && nextType === TokenType.IMMUTABLE) ||
-				(token.type === TokenType.IDENTIFIER && this.traitNames.has(token.value) && nextType === TokenType.IMMUTABLE);
-
-			if (isStatement) {
-				body.push(this.parseStatement());
-			} else {
-				// Parse as expression (potential result value)
-				const expr = this.parseExpression();
-				this.skipNewlines();
-
-				// Check if this is followed by | or ; (end of arm)
-				if (this.peek().type === TokenType.PIPE || this.peek().type === TokenType.SEMICOLON) {
-					resultExpression = expr;
-				} else {
-					// More statements follow
-					body.push({
-						type: "ExpressionStatement",
-						expression: expr,
-						line: token.line,
-						column: token.column,
-					});
-				}
-			}
-		}
+		const items = this.parseBodyItems(() => this.peek().type === TokenType.PIPE || this.peek().type === TokenType.SEMICOLON);
 
 		return {
 			pattern,
 			guard,
-			body,
-			resultExpression,
+			body: items.body,
+			resultExpression: items.result ?? undefined,
 			line: pipeToken.line,
 			column: pipeToken.column,
 		};
@@ -1344,29 +1102,10 @@ export class Parser {
 		const spawnToken = this.advance(); // consume ~>
 		const nameToken = this.expect([TokenType.IDENTIFIER]);
 
-		// Parse the function call
-		this.expect([TokenType.LPAREN]);
-		const args: FunctionArgument[] = [];
-		while (this.peek().type !== TokenType.RPAREN) {
-			if (this.peek().type === TokenType.IDENTIFIER && this.peekNext()?.type === TokenType.EQUALS) {
-				const argNameToken = this.advance();
-				this.advance(); // consume =
-				const value = this.parseExpression();
-				args.push({ name: argNameToken.value, value });
-			} else {
-				const value = this.parseExpression();
-				args.push({ value });
-			}
-			if (this.peek().type === TokenType.COMMA) {
-				this.advance();
-			}
-		}
-		this.expect([TokenType.RPAREN]);
-
 		const call: FunctionCall = {
 			type: "FunctionCall",
 			name: nameToken.value,
-			arguments: args,
+			arguments: this.parseCallArguments(),
 			line: nameToken.line,
 			column: nameToken.column,
 		};
@@ -1382,15 +1121,7 @@ export class Parser {
 		while (this.peek().type === TokenType.DOT) {
 			this.advance(); // consume .
 			const methodToken = this.expect([TokenType.IDENTIFIER]);
-			this.expect([TokenType.LPAREN]);
-			const methodArgs: Expression[] = [];
-			while (this.peek().type !== TokenType.RPAREN) {
-				methodArgs.push(this.parseExpression());
-				if (this.peek().type === TokenType.COMMA) {
-					this.advance();
-				}
-			}
-			this.expect([TokenType.RPAREN]);
+			const methodArgs = this.parseCallArguments().map((a) => a.value);
 			expr = {
 				type: "MethodCall",
 				object: expr,
@@ -1438,16 +1169,29 @@ export class Parser {
 
 		// Identifier-based patterns
 		if (token.type === TokenType.IDENTIFIER) {
-			// Enum pattern: Color.Red
+			// Enum pattern: Color.Red, or with payload: Msg.SetName(name)
 			if (this.enumNames.has(token.value)) {
 				this.advance(); // consume enum name
 				this.expect([TokenType.DOT]);
 				const variantToken = this.expect([TokenType.IDENTIFIER]);
-				return {
+				const enumPattern: EnumPattern = {
 					kind: "enum",
 					enumName: token.value,
 					variant: variantToken.value,
-				} as EnumPattern;
+				};
+				if (this.peek().type === TokenType.LPAREN) {
+					this.advance(); // consume (
+					const fields: PatternField[] = [];
+					while (this.peek().type !== TokenType.RPAREN) {
+						fields.push(this.parsePatternField());
+						if (this.peek().type === TokenType.COMMA) {
+							this.advance();
+						}
+					}
+					this.expect([TokenType.RPAREN]);
+					enumPattern.fields = fields;
+				}
+				return enumPattern;
 			}
 
 			// Struct pattern: Point(x, y)
@@ -1527,13 +1271,18 @@ export class Parser {
 			return { pattern: { kind: "literal", value: this.parseBoolLiteral() } };
 		}
 
+		// Nested enum or struct pattern: Option.Some(Color.Red), Pair(Point(0, y), _)
+		if (token.type === TokenType.IDENTIFIER && (this.enumNames.has(token.value) || this.structNames.has(token.value))) {
+			return { pattern: this.parsePattern() };
+		}
+
 		// Binding: variable name
 		if (token.type === TokenType.IDENTIFIER) {
 			this.advance();
 			return { binding: token.value };
 		}
 
-		throw new Error(`Expected pattern field at line ${token.line}, column ${token.column}`);
+		throw new ZZError(`Expected pattern field`, token.line, token.column);
 	}
 
 	private parseJLiteral(): JLiteral {
@@ -1543,7 +1292,7 @@ export class Parser {
 		const fields: JField[] = [];
 
 		while (this.peek().type !== TokenType.RBRACE) {
-			const keyToken = this.expect([TokenType.IDENTIFIER]);
+			const keyToken = this.expect([TokenType.IDENTIFIER, TokenType.STRING_LITERAL, TokenType.NUMBER_LITERAL]); // name, "any string", or a number (for {i: V} maps)
 
 			this.expect([TokenType.ELSE]); // : lexes as ELSE token
 
@@ -1620,23 +1369,62 @@ export class Parser {
 		};
 	}
 
+	// Enum declaration. Variants may carry values and the enum may be generic:
+	//   E Color Red Green Blue ;
+	//   E Msg Inc SetName(s) Move(i, i) ;
+	//   E Option<T> Some(T) None ;
 	private parseEnumDeclaration(exported: boolean = false): EnumDeclaration {
 		const enumToken = this.advance(); // consume E
 		const nameToken = this.expect([TokenType.IDENTIFIER]);
+
+		let typeParameters: TypeParameterDecl[] = [];
+		if (this.peek().type === TokenType.LT) {
+			this.advance(); // consume <
+			typeParameters = this.parseTypeParameterList();
+			typeParameters.forEach((tp) => this.typeParamNames.add(tp.name));
+		}
 		this.skipNewlines();
 
 		const variants: string[] = [];
+		const payloads: { [variant: string]: DataType[] } = {};
 		while (this.peek().type !== TokenType.SEMICOLON) {
 			const variantToken = this.expect([TokenType.IDENTIFIER]);
 			variants.push(variantToken.value);
+
+			if (this.peek().type === TokenType.LPAREN) {
+				this.advance(); // consume (
+				this.skipNewlines();
+				const types: DataType[] = [];
+				while (this.peek().type !== TokenType.RPAREN) {
+					types.push(this.parseType());
+					// Optional documentation name: Move(i#dx, i#dy)
+					if (this.peek().type === TokenType.IMMUTABLE) {
+						this.advance();
+						this.expect([TokenType.IDENTIFIER]);
+					}
+					if (this.peek().type === TokenType.COMMA) {
+						this.advance();
+					}
+					this.skipNewlines();
+				}
+				this.expect([TokenType.RPAREN]);
+				if (types.length === 0) {
+					throw new ZZError(`Variant '${variantToken.value}' has an empty payload; drop the parentheses`, variantToken.line, variantToken.column);
+				}
+				payloads[variantToken.value] = types;
+			}
 			this.skipNewlines();
 		}
 		this.expect([TokenType.SEMICOLON]);
+
+		typeParameters.forEach((tp) => this.typeParamNames.delete(tp.name));
 
 		return {
 			type: "EnumDeclaration",
 			name: nameToken.value,
 			variants,
+			payloads,
+			typeParameters,
 			exported,
 			line: enumToken.line,
 			column: enumToken.column,
@@ -1676,319 +1464,18 @@ export class Parser {
 	// Parse trait method signature: [ReturnType] Z methodName(params)
 	private parseTraitMethodSignature(): TraitMethodSignature {
 		let returnType: DataType | "void" = "void";
-
-		// Check for return type before Z
-		if (this.peek().type !== TokenType.FUNC) {
-			returnType = this.parseReturnType();
+		if (!(this.peek().type === TokenType.FUNC && this.peekNext()?.type === TokenType.IDENTIFIER)) {
+			returnType = this.parseType();
 		}
 
 		this.expect([TokenType.FUNC]); // consume Z
 		const nameToken = this.expect([TokenType.IDENTIFIER]);
-		this.expect([TokenType.LPAREN]);
-
-		const parameters: Parameter[] = [];
-		while (this.peek().type !== TokenType.RPAREN) {
-			parameters.push(this.parseTraitParameter());
-			if (this.peek().type === TokenType.COMMA) {
-				this.advance();
-			}
-			this.skipNewlines();
-		}
-		this.expect([TokenType.RPAREN]);
+		const parameters = this.parseParameterList();
 
 		return {
 			name: nameToken.value,
 			parameters,
 			returnType,
-		};
-	}
-
-	// Parse a return type for trait method signatures
-	private parseReturnType(): DataType {
-		const token = this.peek();
-
-		if (this.isTypeToken(token.type)) {
-			this.advance();
-			const typeMap: Record<string, DataType> = {
-				[TokenType.TYPE_STRING]: "string",
-				[TokenType.TYPE_INT]: "int",
-				[TokenType.TYPE_FLOAT]: "float",
-				[TokenType.TYPE_BOOL]: "bool",
-			};
-			let dataType: DataType = typeMap[token.type] || "int";
-
-			// Check for array return type
-			if (this.peek().type === TokenType.LBRACKET) {
-				this.advance(); // consume [
-				let size: number | undefined;
-				if (this.peek().type === TokenType.NUMBER_LITERAL) {
-					size = parseInt(this.advance().value, 10);
-				}
-				this.expect([TokenType.RBRACKET]);
-				dataType = { kind: "array", elementType: dataType as any, size };
-				dataType = this.wrapInArrayLayers(dataType);
-			}
-			return dataType;
-		}
-
-		if (token.type === TokenType.IDENTIFIER && this.structNames.has(token.value)) {
-			this.advance();
-			let dataType: DataType = { kind: "struct", name: token.value };
-			if (this.peek().type === TokenType.LBRACKET) {
-				this.advance();
-				let size: number | undefined;
-				if (this.peek().type === TokenType.NUMBER_LITERAL) {
-					size = parseInt(this.advance().value, 10);
-				}
-				this.expect([TokenType.RBRACKET]);
-				dataType = { kind: "array", elementType: { kind: "struct", name: token.value }, size };
-				dataType = this.wrapInArrayLayers(dataType);
-			}
-			return dataType;
-		}
-
-		if (token.type === TokenType.IDENTIFIER && this.enumNames.has(token.value)) {
-			this.advance();
-			let dataType: DataType = { kind: "enum", name: token.value };
-			if (this.peek().type === TokenType.LBRACKET) {
-				this.advance();
-				let size: number | undefined;
-				if (this.peek().type === TokenType.NUMBER_LITERAL) {
-					size = parseInt(this.advance().value, 10);
-				}
-				this.expect([TokenType.RBRACKET]);
-				dataType = { kind: "array", elementType: { kind: "enum", name: token.value }, size };
-				dataType = this.wrapInArrayLayers(dataType);
-			}
-			return dataType;
-		}
-
-		if (token.type === TokenType.IDENTIFIER && this.traitNames.has(token.value)) {
-			this.advance();
-			let dataType: DataType = { kind: "trait", name: token.value };
-			if (this.peek().type === TokenType.LBRACKET) {
-				this.advance();
-				let size: number | undefined;
-				if (this.peek().type === TokenType.NUMBER_LITERAL) {
-					size = parseInt(this.advance().value, 10);
-				}
-				this.expect([TokenType.RBRACKET]);
-				dataType = { kind: "array", elementType: { kind: "trait", name: token.value }, size };
-				dataType = this.wrapInArrayLayers(dataType);
-			}
-			return dataType;
-		}
-
-		if (token.type === TokenType.IDENTIFIER && this.typeParamNames.has(token.value)) {
-			this.advance();
-			return { kind: "typeParameter", name: token.value };
-		}
-
-		if (token.type === TokenType.TYPE_J) {
-			this.advance();
-			if (this.peek().type === TokenType.LBRACKET) {
-				this.advance();
-				let size: number | undefined;
-				if (this.peek().type === TokenType.NUMBER_LITERAL) {
-					size = parseInt(this.advance().value, 10);
-				}
-				this.expect([TokenType.RBRACKET]);
-				return { kind: "array", elementType: { kind: "j" }, size };
-			}
-			return { kind: "j" };
-		}
-
-		throw new Error(`Expected return type at line ${token.line}`);
-	}
-
-	// Parse a parameter in a trait method signature
-	private parseTraitParameter(): Parameter {
-		const paramTypeToken = this.peek();
-		let paramType: DataType;
-
-		if (this.isTypeToken(paramTypeToken.type)) {
-			this.advance();
-			const typeMap: Record<string, DataType> = {
-				[TokenType.TYPE_STRING]: "string",
-				[TokenType.TYPE_INT]: "int",
-				[TokenType.TYPE_FLOAT]: "float",
-				[TokenType.TYPE_BOOL]: "bool",
-			};
-			paramType = typeMap[paramTypeToken.type] || "int";
-			// Check for array
-			if (this.peek().type === TokenType.LBRACKET) {
-				this.advance();
-				let size: number | undefined;
-				if (this.peek().type === TokenType.NUMBER_LITERAL) {
-					size = parseInt(this.advance().value, 10);
-				}
-				this.expect([TokenType.RBRACKET]);
-				paramType = { kind: "array", elementType: paramType as any, size };
-				paramType = this.wrapInArrayLayers(paramType);
-			}
-		} else if (paramTypeToken.type === TokenType.IDENTIFIER && this.structNames.has(paramTypeToken.value)) {
-			this.advance();
-			const structType: StructType = { kind: "struct", name: paramTypeToken.value };
-			if (this.peek().type === TokenType.LBRACKET) {
-				this.advance();
-				let size: number | undefined;
-				if (this.peek().type === TokenType.NUMBER_LITERAL) {
-					size = parseInt(this.advance().value, 10);
-				}
-				this.expect([TokenType.RBRACKET]);
-				paramType = { kind: "array", elementType: structType, size };
-				paramType = this.wrapInArrayLayers(paramType);
-			} else {
-				paramType = structType;
-			}
-		} else if (paramTypeToken.type === TokenType.IDENTIFIER && this.enumNames.has(paramTypeToken.value)) {
-			this.advance();
-			const enumType: EnumType = { kind: "enum", name: paramTypeToken.value };
-			if (this.peek().type === TokenType.LBRACKET) {
-				this.advance();
-				let size: number | undefined;
-				if (this.peek().type === TokenType.NUMBER_LITERAL) {
-					size = parseInt(this.advance().value, 10);
-				}
-				this.expect([TokenType.RBRACKET]);
-				paramType = { kind: "array", elementType: enumType, size };
-				paramType = this.wrapInArrayLayers(paramType);
-			} else {
-				paramType = enumType;
-			}
-		} else if (paramTypeToken.type === TokenType.IDENTIFIER && this.traitNames.has(paramTypeToken.value)) {
-			this.advance();
-			const traitType: TraitType = { kind: "trait", name: paramTypeToken.value };
-			if (this.peek().type === TokenType.LBRACKET) {
-				this.advance();
-				let size: number | undefined;
-				if (this.peek().type === TokenType.NUMBER_LITERAL) {
-					size = parseInt(this.advance().value, 10);
-				}
-				this.expect([TokenType.RBRACKET]);
-				paramType = { kind: "array", elementType: traitType, size };
-				paramType = this.wrapInArrayLayers(paramType);
-			} else {
-				paramType = traitType;
-			}
-		} else if (paramTypeToken.type === TokenType.IDENTIFIER && this.typeParamNames.has(paramTypeToken.value)) {
-			this.advance();
-			paramType = { kind: "typeParameter", name: paramTypeToken.value };
-			if (this.peek().type === TokenType.LBRACKET) {
-				this.advance();
-				let size: number | undefined;
-				if (this.peek().type === TokenType.NUMBER_LITERAL) {
-					size = parseInt(this.advance().value, 10);
-				}
-				this.expect([TokenType.RBRACKET]);
-				paramType = { kind: "array", elementType: paramType as any, size };
-				paramType = this.wrapInArrayLayers(paramType);
-			}
-		} else if (paramTypeToken.type === TokenType.TYPE_J) {
-			this.advance();
-			if (this.peek().type === TokenType.LBRACKET) {
-				this.advance();
-				let size: number | undefined;
-				if (this.peek().type === TokenType.NUMBER_LITERAL) {
-					size = parseInt(this.advance().value, 10);
-				}
-				this.expect([TokenType.RBRACKET]);
-				paramType = { kind: "array", elementType: { kind: "j" }, size };
-				paramType = this.wrapInArrayLayers(paramType);
-			} else {
-				paramType = { kind: "j" };
-			}
-		} else {
-			throw new Error(`Expected parameter type at line ${paramTypeToken.line}`);
-		}
-
-		this.expect([TokenType.IMMUTABLE]); // trait params always immutable
-		const nameToken = this.expect([TokenType.IDENTIFIER]);
-		return { dataType: paramType, name: nameToken.value };
-	}
-
-	// Parse trait-typed variable declaration: Printable#item = expr
-	private parseTraitVariableDeclaration(exported: boolean = false): VariableDeclaration {
-		const typeToken = this.advance(); // consume trait name
-		const traitName = typeToken.value;
-
-		// Check for array of trait: Printable[]#items
-		let dataType: DataType;
-		if (this.peek().type === TokenType.LBRACKET) {
-			this.advance(); // consume [
-			let size: number | undefined;
-			if (this.peek().type === TokenType.NUMBER_LITERAL) {
-				const sizeToken = this.advance();
-				size = parseInt(sizeToken.value, 10);
-			}
-			this.expect([TokenType.RBRACKET]);
-			dataType = { kind: "array", elementType: { kind: "trait", name: traitName }, size };
-			dataType = this.wrapInArrayLayers(dataType);
-		} else {
-			dataType = { kind: "trait", name: traitName };
-		}
-
-		const mutabilityToken = this.expect([TokenType.IMMUTABLE, TokenType.MUTABLE]);
-		const mutability: Mutability = mutabilityToken.type === TokenType.IMMUTABLE ? "immutable" : "mutable";
-
-		const nameToken = this.expect([TokenType.IDENTIFIER]);
-		const name = nameToken.value;
-
-		this.expect([TokenType.EQUALS]);
-		const value = this.parseExpression();
-		this.expectEndOfStatement();
-
-		return {
-			type: "VariableDeclaration",
-			dataType,
-			mutability,
-			name,
-			value,
-			exported,
-			line: typeToken.line,
-			column: typeToken.column,
-		};
-	}
-
-	private parseEnumVariableDeclaration(exported: boolean = false): VariableDeclaration {
-		const typeToken = this.advance(); // consume enum name (e.g., Color)
-		const enumName = typeToken.value;
-
-		// Check for array of enum: Color[]#colors
-		let dataType: DataType;
-		if (this.peek().type === TokenType.LBRACKET) {
-			this.advance(); // consume [
-			let size: number | undefined;
-			if (this.peek().type === TokenType.NUMBER_LITERAL) {
-				const sizeToken = this.advance();
-				size = parseInt(sizeToken.value, 10);
-			}
-			this.expect([TokenType.RBRACKET]);
-			dataType = { kind: "array", elementType: { kind: "enum", name: enumName }, size };
-			dataType = this.wrapInArrayLayers(dataType);
-		} else {
-			dataType = { kind: "enum", name: enumName };
-		}
-
-		const mutabilityToken = this.expect([TokenType.IMMUTABLE, TokenType.MUTABLE]);
-		const mutability: Mutability = mutabilityToken.type === TokenType.IMMUTABLE ? "immutable" : "mutable";
-
-		const nameToken = this.expect([TokenType.IDENTIFIER]);
-		const name = nameToken.value;
-
-		this.expect([TokenType.EQUALS]);
-		const value = this.parseExpression();
-		this.expectEndOfStatement();
-
-		return {
-			type: "VariableDeclaration",
-			dataType,
-			mutability,
-			name,
-			value,
-			exported,
-			line: typeToken.line,
-			column: typeToken.column,
 		};
 	}
 
@@ -2030,18 +1517,16 @@ export class Parser {
 		const methods: StructMethod[] = [];
 
 		while (this.peek().type !== TokenType.SEMICOLON) {
-			// Check if this is a method declaration (type Z or Z for void)
-			if (this.isMethodStart()) {
+			const declKind =
+				this.peek().type === TokenType.FUNC && this.peekNext()?.type === TokenType.IDENTIFIER
+					? "function"
+					: this.typedDeclarationKind(0);
+			if (declKind === "function") {
 				methods.push(this.parseStructMethod());
-			} else if (
-				this.isTypeToken(this.peek().type) ||
-				this.isStructOrEnumType(this.peek()) ||
-				this.typeParamNames.has(this.peek().value)
-			) {
-				// Field declaration: type#name (including type parameters)
+			} else if (declKind === "variable") {
 				fields.push(this.parseStructField());
 			} else {
-				throw new Error(`Unexpected token in struct body at line ${this.peek().line}`);
+				throw new ZZError(`Unexpected token '${this.peek().value}' in struct body`, this.peek().line, this.peek().column);
 			}
 			this.skipNewlines();
 		}
@@ -2063,110 +1548,10 @@ export class Parser {
 		};
 	}
 
-	private isMethodStart(): boolean {
-		const token = this.peek();
-		const nextToken = this.peekNext();
-
-		// Void method: Z methodName(
-		if (token.type === TokenType.FUNC) {
-			return true;
-		}
-
-		// Method with return type: type Z methodName( or type[] Z methodName(
-		if (this.isTypeToken(token.type) || this.isStructOrEnumType(token)) {
-			// Check if Z follows (possibly after [] for array types)
-			let lookAhead = 1;
-			if (this.tokens[this.pos + lookAhead]?.type === TokenType.LBRACKET) {
-				lookAhead++; // skip [
-				if (this.tokens[this.pos + lookAhead]?.type === TokenType.NUMBER_LITERAL) {
-					lookAhead++; // skip optional size
-				}
-				if (this.tokens[this.pos + lookAhead]?.type === TokenType.RBRACKET) {
-					lookAhead++; // skip ]
-				}
-			}
-			return this.tokens[this.pos + lookAhead]?.type === TokenType.FUNC;
-		}
-
-		return false;
-	}
-
-	private isStructOrEnumType(token: Token): boolean {
-		return (
-			token.type === TokenType.IDENTIFIER && (this.structNames.has(token.value) || this.enumNames.has(token.value) || this.traitNames.has(token.value))
-		);
-	}
-
 	private parseStructField(): StructField {
-		const typeToken = this.peek();
-		let dataType: DataType;
-
-		// Check for type parameter
-		if (typeToken.type === TokenType.IDENTIFIER && this.typeParamNames.has(typeToken.value)) {
-			this.advance();
-			dataType = { kind: "typeParameter", name: typeToken.value };
-
-			// Check for array of type param: T[]
-			if (this.peek().type === TokenType.LBRACKET) {
-				this.advance();
-				let size: number | undefined;
-				if (this.peek().type === TokenType.NUMBER_LITERAL) {
-					size = parseInt(this.advance().value, 10);
-				}
-				this.expect([TokenType.RBRACKET]);
-				dataType = { kind: "array", elementType: dataType, size };
-				dataType = this.wrapInArrayLayers(dataType);
-			}
-		}
-		// Check for struct or enum type
-		else if (typeToken.type === TokenType.IDENTIFIER) {
-			this.advance();
-			if (this.structNames.has(typeToken.value)) {
-				let structType: StructType = { kind: "struct", name: typeToken.value };
-
-				// Parse type arguments if present: StructName<T>
-				if (this.peek().type === TokenType.LT) {
-					this.advance();
-					structType.typeArguments = this.parseTypeArgumentList();
-				}
-
-				dataType = structType;
-			} else if (this.enumNames.has(typeToken.value)) {
-				dataType = { kind: "enum", name: typeToken.value };
-			} else if (this.traitNames.has(typeToken.value)) {
-				dataType = { kind: "trait", name: typeToken.value };
-			} else {
-				throw new Error(`Unknown type '${typeToken.value}' at line ${typeToken.line}`);
-			}
-		} else if (typeToken.type === TokenType.TYPE_J) {
-			this.advance();
-			dataType = { kind: "j" } as JType;
-		} else if (this.isTupleTypeToken(typeToken.type)) {
-			this.advance();
-			const elementType = this.tupleTokenToElementType(typeToken);
-			const length = typeToken.tupleLength === "N" ? undefined : parseInt(typeToken.tupleLength!, 10);
-			dataType = { kind: "tuple", elementType, length };
-		} else {
-			this.advance();
-			dataType = this.tokenToDataType(typeToken.type);
-
-			// Check for array type: i[], s[], etc.
-			if (this.peek().type === TokenType.LBRACKET) {
-				this.advance(); // consume [
-				let size: number | undefined;
-				if (this.peek().type === TokenType.NUMBER_LITERAL) {
-					const sizeToken = this.advance();
-					size = parseInt(sizeToken.value, 10);
-				}
-				this.expect([TokenType.RBRACKET]);
-				dataType = { kind: "array", elementType: dataType as PrimitiveType, size };
-				dataType = this.wrapInArrayLayers(dataType);
-			}
-		}
-
+		const dataType = this.parseType();
 		this.expect([TokenType.IMMUTABLE]); // Fields use # (immutable declaration syntax)
 		const nameToken = this.expect([TokenType.IDENTIFIER]);
-
 		this.skipNewlines();
 
 		return {
@@ -2178,267 +1563,16 @@ export class Parser {
 	private parseStructMethod(): StructMethod {
 		const startToken = this.peek();
 		let returnType: DataType | "void" = "void";
-
-		// Check for return type before Z
-		if (this.peek().type !== TokenType.FUNC) {
-			const typeToken = this.advance();
-
-			// Check for type parameter return type
-			if (typeToken.type === TokenType.IDENTIFIER && this.typeParamNames.has(typeToken.value)) {
-				returnType = { kind: "typeParameter", name: typeToken.value };
-
-				// Check for array of type param: T[]
-				if (this.peek().type === TokenType.LBRACKET) {
-					this.advance();
-					let size: number | undefined;
-					if (this.peek().type === TokenType.NUMBER_LITERAL) {
-						size = parseInt(this.advance().value, 10);
-					}
-					this.expect([TokenType.RBRACKET]);
-					returnType = { kind: "array", elementType: returnType, size };
-					returnType = this.wrapInArrayLayers(returnType);
-				}
-			}
-			// Check for struct or enum return type
-			else if (typeToken.type === TokenType.IDENTIFIER) {
-				if (this.structNames.has(typeToken.value)) {
-					returnType = { kind: "struct", name: typeToken.value };
-				} else if (this.enumNames.has(typeToken.value)) {
-					returnType = { kind: "enum", name: typeToken.value };
-				}
-			} else if (typeToken.type === TokenType.TYPE_J) {
-				returnType = { kind: "j" } as JType;
-			} else if (this.isTupleTypeToken(typeToken.type)) {
-				const elementType = this.tupleTokenToElementType(typeToken);
-				const length = typeToken.tupleLength === "N" ? undefined : parseInt(typeToken.tupleLength!, 10);
-				returnType = { kind: "tuple", elementType, length };
-			} else {
-				const baseType = this.tokenToDataType(typeToken.type);
-
-				// Check for array return type
-				if (this.peek().type === TokenType.LBRACKET) {
-					this.advance(); // consume [
-					let size: number | undefined;
-					if (this.peek().type === TokenType.NUMBER_LITERAL) {
-						const sizeToken = this.advance();
-						size = parseInt(sizeToken.value, 10);
-					}
-					this.expect([TokenType.RBRACKET]);
-					returnType = { kind: "array", elementType: baseType, size };
-					returnType = this.wrapInArrayLayers(returnType);
-				} else {
-					returnType = baseType;
-				}
-			}
+		if (!(this.peek().type === TokenType.FUNC && this.peekNext()?.type === TokenType.IDENTIFIER)) {
+			returnType = this.parseType();
 		}
 
-		// Consume Z
 		this.expect([TokenType.FUNC]);
-
-		// Method name
 		const nameToken = this.expect([TokenType.IDENTIFIER]);
-
-		// Parameters
-		this.expect([TokenType.LPAREN]);
-		const parameters: Parameter[] = [];
-
-		while (this.peek().type !== TokenType.RPAREN) {
-			let paramType: DataType;
-			const paramTypeToken = this.peek();
-
-			// Check for type parameter: T#item or T[]#items
-			if (paramTypeToken.type === TokenType.IDENTIFIER && this.typeParamNames.has(paramTypeToken.value)) {
-				this.advance();
-				paramType = { kind: "typeParameter", name: paramTypeToken.value };
-
-				// Check for array of type param: T[]
-				if (this.peek().type === TokenType.LBRACKET) {
-					this.advance();
-					let size: number | undefined;
-					if (this.peek().type === TokenType.NUMBER_LITERAL) {
-						size = parseInt(this.advance().value, 10);
-					}
-					this.expect([TokenType.RBRACKET]);
-					paramType = { kind: "array", elementType: paramType, size };
-					paramType = this.wrapInArrayLayers(paramType);
-				}
-			}
-			// Check for struct parameter type: Person#p or Person[]#people
-			else if (paramTypeToken.type === TokenType.IDENTIFIER && this.structNames.has(paramTypeToken.value)) {
-				this.advance();
-				const structType: StructType = { kind: "struct", name: paramTypeToken.value };
-				// Check for array of struct
-				if (this.peek().type === TokenType.LBRACKET) {
-					this.advance(); // consume [
-					let size: number | undefined;
-					if (this.peek().type === TokenType.NUMBER_LITERAL) {
-						size = parseInt(this.advance().value, 10);
-					}
-					this.expect([TokenType.RBRACKET]);
-					paramType = { kind: "array", elementType: structType, size };
-					paramType = this.wrapInArrayLayers(paramType);
-				} else {
-					paramType = structType;
-				}
-			}
-			// Check for enum parameter type: Color#c or Color[]#colors
-			else if (paramTypeToken.type === TokenType.IDENTIFIER && this.enumNames.has(paramTypeToken.value)) {
-				this.advance();
-				const enumType: EnumType = { kind: "enum", name: paramTypeToken.value };
-				// Check for array of enum
-				if (this.peek().type === TokenType.LBRACKET) {
-					this.advance(); // consume [
-					let size: number | undefined;
-					if (this.peek().type === TokenType.NUMBER_LITERAL) {
-						size = parseInt(this.advance().value, 10);
-					}
-					this.expect([TokenType.RBRACKET]);
-					paramType = { kind: "array", elementType: enumType, size };
-					paramType = this.wrapInArrayLayers(paramType);
-				} else {
-					paramType = enumType;
-				}
-			}
-			// Check for trait parameter type: Printable#p or Printable[]#items
-			else if (paramTypeToken.type === TokenType.IDENTIFIER && this.traitNames.has(paramTypeToken.value)) {
-				this.advance();
-				const traitType: TraitType = { kind: "trait", name: paramTypeToken.value };
-				if (this.peek().type === TokenType.LBRACKET) {
-					this.advance();
-					let size: number | undefined;
-					if (this.peek().type === TokenType.NUMBER_LITERAL) {
-						size = parseInt(this.advance().value, 10);
-					}
-					this.expect([TokenType.RBRACKET]);
-					paramType = { kind: "array", elementType: traitType, size };
-					paramType = this.wrapInArrayLayers(paramType);
-				} else {
-					paramType = traitType;
-				}
-			}
-			// Check for J parameter type: J#config or J[]#configs
-			else if (paramTypeToken.type === TokenType.TYPE_J) {
-				this.advance();
-				// Check for array of J
-				if (this.peek().type === TokenType.LBRACKET) {
-					this.advance(); // consume [
-					let size: number | undefined;
-					if (this.peek().type === TokenType.NUMBER_LITERAL) {
-						size = parseInt(this.advance().value, 10);
-					}
-					this.expect([TokenType.RBRACKET]);
-					paramType = { kind: "array", elementType: { kind: "j" }, size };
-					paramType = this.wrapInArrayLayers(paramType);
-				} else {
-					paramType = { kind: "j" } as JType;
-				}
-			}
-			// Check for tuple type: ti3#t or ti3[]#tuples
-			else if (this.isTupleTypeToken(paramTypeToken.type)) {
-				this.advance();
-				const tupleElementType = this.tupleTokenToElementType(paramTypeToken);
-				const tupleLength = paramTypeToken.tupleLength === "N" ? undefined : parseInt(paramTypeToken.tupleLength!, 10);
-				const tupleType: TupleType = { kind: "tuple", elementType: tupleElementType, length: tupleLength };
-				// Check for array of tuples
-				if (this.peek().type === TokenType.LBRACKET) {
-					this.advance(); // consume [
-					let size: number | undefined;
-					if (this.peek().type === TokenType.NUMBER_LITERAL) {
-						size = parseInt(this.advance().value, 10);
-					}
-					this.expect([TokenType.RBRACKET]);
-					paramType = { kind: "array", elementType: tupleType, size };
-					paramType = this.wrapInArrayLayers(paramType);
-				} else {
-					paramType = tupleType;
-				}
-			}
-			// Check for primitive type
-			else if (this.isTypeToken(paramTypeToken.type)) {
-				this.advance();
-				const baseType = this.tokenToDataType(paramTypeToken.type);
-				paramType = baseType;
-
-				// Check for array parameter
-				if (this.peek().type === TokenType.LBRACKET) {
-					this.advance();
-					let size: number | undefined;
-					if (this.peek().type === TokenType.NUMBER_LITERAL) {
-						const sizeToken = this.advance();
-						size = parseInt(sizeToken.value, 10);
-					}
-					this.expect([TokenType.RBRACKET]);
-					paramType = { kind: "array", elementType: baseType, size };
-					paramType = this.wrapInArrayLayers(paramType);
-				}
-			} else {
-				throw new Error(`Expected type for parameter at line ${paramTypeToken.line}`);
-			}
-
-			this.expect([TokenType.IMMUTABLE]);
-			const paramNameToken = this.expect([TokenType.IDENTIFIER]);
-			parameters.push({ dataType: paramType, name: paramNameToken.value });
-		}
-
-		this.expect([TokenType.RPAREN]);
+		const parameters = this.parseParameterList();
 		this.skipNewlines();
 
-		// Parse method body - statements until ;
-		const body: Statement[] = [];
-		let returnExpression: Expression | null = null;
-
-		while (this.peek().type !== TokenType.SEMICOLON && !this.isAtEnd()) {
-			this.skipNewlines();
-			if (this.peek().type === TokenType.SEMICOLON) break;
-
-			const token = this.peek();
-			const nextType = this.peekNext()?.type;
-			const isStatement =
-				(this.isTypeToken(token.type) && nextType !== TokenType.FUNC) ||
-				token.type === TokenType.PRINT ||
-				token.type === TokenType.ERROR ||
-				token.type === TokenType.WHILE ||
-				token.type === TokenType.IF ||
-				token.type === TokenType.FUNC ||
-				token.type === TokenType.THROW ||
-				token.type === TokenType.BREAK ||
-				token.type === TokenType.CONTINUE ||
-				token.type === TokenType.SPAWN ||
-				token.type === TokenType.JS_BLOCK ||
-				(token.type === TokenType.IDENTIFIER && nextType === TokenType.EQUALS) ||
-				(token.type === TokenType.IDENTIFIER &&
-					(nextType === TokenType.PLUS_PLUS || nextType === TokenType.MINUS_MINUS)) ||
-				(token.type === TokenType.IDENTIFIER && this.isCompoundAssignmentToken(nextType));
-
-			if (isStatement) {
-				body.push(this.parseStatement());
-			} else {
-				const expr = this.parseExpression();
-				this.skipNewlines();
-				if (this.peek().type === TokenType.SEMICOLON) {
-					if (returnType !== "void") {
-						returnExpression = expr;
-					} else {
-						body.push({
-							type: "ExpressionStatement",
-							expression: expr,
-							line: token.line,
-							column: token.column,
-						});
-					}
-				} else {
-					body.push({
-						type: "ExpressionStatement",
-						expression: expr,
-						line: token.line,
-						column: token.column,
-					});
-				}
-			}
-		}
-
-		this.expect([TokenType.SEMICOLON]);
-		this.skipNewlines();
+		const { body, returnExpression } = this.parseFunctionBody(returnType);
 
 		return {
 			name: nameToken.value,
@@ -2451,472 +1585,36 @@ export class Parser {
 		};
 	}
 
-	private parseStructVariableDeclaration(exported: boolean = false): VariableDeclaration {
-		const typeToken = this.advance(); // consume struct name (e.g., Person)
-		const structName = typeToken.value;
-
-		// Parse type arguments if present: StructName<Type, Type>
-		let structType: StructType = { kind: "struct", name: structName };
-		if (this.peek().type === TokenType.LT) {
-			this.advance(); // consume <
-			structType.typeArguments = this.parseTypeArgumentList();
-		}
-
-		// Check for array of struct: StructName<T>[]#people
-		let dataType: DataType;
-		if (this.peek().type === TokenType.LBRACKET) {
-			this.advance(); // consume [
-			let size: number | undefined;
-			if (this.peek().type === TokenType.NUMBER_LITERAL) {
-				size = parseInt(this.advance().value, 10);
-			}
-			this.expect([TokenType.RBRACKET]);
-			dataType = { kind: "array", elementType: structType, size };
-			dataType = this.wrapInArrayLayers(dataType);
-		} else {
-			dataType = structType;
-		}
-
-		const mutabilityToken = this.expect([TokenType.IMMUTABLE, TokenType.MUTABLE]);
-		const mutability: Mutability = mutabilityToken.type === TokenType.IMMUTABLE ? "immutable" : "mutable";
-
-		const nameToken = this.expect([TokenType.IDENTIFIER]);
-		const name = nameToken.value;
-
-		this.expect([TokenType.EQUALS]);
-		const value = this.parseExpression();
-		this.expectEndOfStatement();
-
-		return {
-			type: "VariableDeclaration",
-			dataType,
-			mutability,
-			name,
-			value,
-			exported,
-			line: typeToken.line,
-			column: typeToken.column,
-		};
-	}
-
 	private parseFunctionDeclaration(exported: boolean = false): FunctionDeclaration {
 		let typeParameters: TypeParameterDecl[] = [];
-		let returnType: DataType | "void" = "void";
-		let startToken = this.peek();
+		const startToken = this.peek();
 
-		// Check for type parameters at start: <T, U> ReturnType Z funcName(...)
-		// or with constraints: <T: Printable> ReturnType Z funcName(...)
+		// Type parameters: <T, U> or <T: Printable>
 		if (this.peek().type === TokenType.LT) {
-			const ltToken = this.advance(); // consume <
-			startToken = ltToken;
+			this.advance(); // consume <
 			typeParameters = this.parseTypeParameterList();
 			this.skipNewlines();
-
-			// Add to scope for parsing return type and parameters
 			typeParameters.forEach((tp) => this.typeParamNames.add(tp.name));
 		}
 
-		// Check for return type before Z (can now reference type parameters)
-		// Check for type parameter return type: T Z or T[] Z
-		if (this.peek().type === TokenType.IDENTIFIER && this.typeParamNames.has(this.peek().value)) {
-			const typeToken = this.advance();
-			startToken = startToken.type === TokenType.LT ? startToken : typeToken;
-			const typeParamType: TypeParameterType = { kind: "typeParameter", name: typeToken.value };
-			// Check for array of type param: T[] Z
-			if (this.peek().type === TokenType.LBRACKET) {
-				this.advance();
-				let size: number | undefined;
-				if (this.peek().type === TokenType.NUMBER_LITERAL) {
-					size = parseInt(this.advance().value, 10);
-				}
-				this.expect([TokenType.RBRACKET]);
-				returnType = { kind: "array", elementType: typeParamType, size };
-				returnType = this.wrapInArrayLayers(returnType);
-			} else {
-				returnType = typeParamType;
-			}
-		}
-		// Check for J return type: J Z or J[] Z
-		else if (this.peek().type === TokenType.TYPE_J) {
-			const typeToken = this.advance();
-			startToken = typeToken;
-			// Check for array of J: J[] Z
-			if (this.peek().type === TokenType.LBRACKET) {
-				this.advance();
-				let size: number | undefined;
-				if (this.peek().type === TokenType.NUMBER_LITERAL) {
-					size = parseInt(this.advance().value, 10);
-				}
-				this.expect([TokenType.RBRACKET]);
-				returnType = { kind: "array", elementType: { kind: "j" }, size };
-				returnType = this.wrapInArrayLayers(returnType);
-			} else {
-				returnType = { kind: "j" } as JType;
-			}
-		} else if (this.isTypeToken(this.peek().type)) {
-			const typeToken = this.advance();
-			startToken = typeToken;
-
-			// Check if it's a tuple type: ti3 Z or ti3[] Z
-			if (this.isTupleTypeToken(typeToken.type)) {
-				const tupleElementType = this.tupleTokenToElementType(typeToken);
-				const tupleLength = typeToken.tupleLength === "N" ? undefined : parseInt(typeToken.tupleLength!, 10);
-				const tupleType: TupleType = { kind: "tuple", elementType: tupleElementType, length: tupleLength };
-				// Check for array of tuples: ti3[] Z
-				if (this.peek().type === TokenType.LBRACKET) {
-					this.advance();
-					let size: number | undefined;
-					if (this.peek().type === TokenType.NUMBER_LITERAL) {
-						size = parseInt(this.advance().value, 10);
-					}
-					this.expect([TokenType.RBRACKET]);
-					returnType = { kind: "array", elementType: tupleType, size };
-					returnType = this.wrapInArrayLayers(returnType);
-				} else {
-					returnType = tupleType;
-				}
-			} else {
-				const baseType = this.tokenToDataType(typeToken.type);
-
-				// Check for array return type: i[] Z, s[] Z, etc.
-				if (this.peek().type === TokenType.LBRACKET) {
-					this.advance(); // consume [
-					let size: number | undefined;
-
-					// Check for optional size
-					if (this.peek().type === TokenType.NUMBER_LITERAL) {
-						const sizeToken = this.advance();
-						size = parseInt(sizeToken.value, 10);
-					}
-
-					this.expect([TokenType.RBRACKET]);
-					returnType = { kind: "array", elementType: baseType, size };
-					returnType = this.wrapInArrayLayers(returnType);
-				} else {
-					returnType = baseType;
-				}
-			}
-		}
-		// Check for enum return type: Color Z or Color[] Z
-		else if (this.peek().type === TokenType.IDENTIFIER && this.enumNames.has(this.peek().value)) {
-			const typeToken = this.advance();
-			startToken = typeToken;
-			const enumType: EnumType = { kind: "enum", name: typeToken.value };
-			// Check for array of enum: Color[] Z
-			if (this.peek().type === TokenType.LBRACKET) {
-				this.advance();
-				let size: number | undefined;
-				if (this.peek().type === TokenType.NUMBER_LITERAL) {
-					size = parseInt(this.advance().value, 10);
-				}
-				this.expect([TokenType.RBRACKET]);
-				returnType = { kind: "array", elementType: enumType, size };
-				returnType = this.wrapInArrayLayers(returnType);
-			} else {
-				returnType = enumType;
-			}
-		}
-		// Check for struct return type: Person Z or Person[] Z
-		else if (this.peek().type === TokenType.IDENTIFIER && this.structNames.has(this.peek().value)) {
-			const typeToken = this.advance();
-			startToken = typeToken;
-			const structType: StructType = { kind: "struct", name: typeToken.value };
-			// Check for array of struct: Person[] Z
-			if (this.peek().type === TokenType.LBRACKET) {
-				this.advance();
-				let size: number | undefined;
-				if (this.peek().type === TokenType.NUMBER_LITERAL) {
-					size = parseInt(this.advance().value, 10);
-				}
-				this.expect([TokenType.RBRACKET]);
-				returnType = { kind: "array", elementType: structType, size };
-				returnType = this.wrapInArrayLayers(returnType);
-			} else {
-				returnType = structType;
-			}
-		}
-		// Check for trait return type: Printable Z or Printable[] Z
-		else if (this.peek().type === TokenType.IDENTIFIER && this.traitNames.has(this.peek().value)) {
-			const typeToken = this.advance();
-			startToken = typeToken;
-			const traitType: TraitType = { kind: "trait", name: typeToken.value };
-			if (this.peek().type === TokenType.LBRACKET) {
-				this.advance();
-				let size: number | undefined;
-				if (this.peek().type === TokenType.NUMBER_LITERAL) {
-					size = parseInt(this.advance().value, 10);
-				}
-				this.expect([TokenType.RBRACKET]);
-				returnType = { kind: "array", elementType: traitType, size };
-				returnType = this.wrapInArrayLayers(returnType);
-			} else {
-				returnType = traitType;
-			}
+		// Return type (absent for void functions: Z name(...))
+		let returnType: DataType | "void" = "void";
+		if (!(this.peek().type === TokenType.FUNC && this.peekNext()?.type === TokenType.IDENTIFIER)) {
+			returnType = this.parseType();
 		}
 
-		// Consume Z
 		this.expect([TokenType.FUNC]);
-
-		// Function name
 		const nameToken = this.expect([TokenType.IDENTIFIER]);
-		const name = nameToken.value;
-
-		// Parameters: (type#name type#name ...)
-		this.expect([TokenType.LPAREN]);
-		const parameters: Parameter[] = [];
-
-		while (this.peek().type !== TokenType.RPAREN) {
-			// Each parameter is type#name, type[]#name, ti5#name, EnumName#name, StructName#name, or T#name (type param)
-			let paramType: DataType;
-			const paramTypeToken = this.peek();
-
-			// Check for type parameter: T#item or T[]#items
-			if (paramTypeToken.type === TokenType.IDENTIFIER && this.typeParamNames.has(paramTypeToken.value)) {
-				this.advance();
-				const typeParamType: TypeParameterType = { kind: "typeParameter", name: paramTypeToken.value };
-				// Check for array of type param
-				if (this.peek().type === TokenType.LBRACKET) {
-					this.advance(); // consume [
-					let size: number | undefined;
-					if (this.peek().type === TokenType.NUMBER_LITERAL) {
-						size = parseInt(this.advance().value, 10);
-					}
-					this.expect([TokenType.RBRACKET]);
-					paramType = { kind: "array", elementType: typeParamType, size };
-					paramType = this.wrapInArrayLayers(paramType);
-				} else {
-					paramType = typeParamType;
-				}
-			}
-			// Check for struct parameter type: Person#p or Person[]#people
-			else if (paramTypeToken.type === TokenType.IDENTIFIER && this.structNames.has(paramTypeToken.value)) {
-				this.advance();
-				const structType: StructType = { kind: "struct", name: paramTypeToken.value };
-				// Check for array of struct
-				if (this.peek().type === TokenType.LBRACKET) {
-					this.advance(); // consume [
-					let size: number | undefined;
-					if (this.peek().type === TokenType.NUMBER_LITERAL) {
-						size = parseInt(this.advance().value, 10);
-					}
-					this.expect([TokenType.RBRACKET]);
-					paramType = { kind: "array", elementType: structType, size };
-					paramType = this.wrapInArrayLayers(paramType);
-				} else {
-					paramType = structType;
-				}
-			}
-			// Check for enum parameter type: Color#c or Color[]#colors
-			else if (paramTypeToken.type === TokenType.IDENTIFIER && this.enumNames.has(paramTypeToken.value)) {
-				this.advance();
-				const enumType: EnumType = { kind: "enum", name: paramTypeToken.value };
-				// Check for array of enum
-				if (this.peek().type === TokenType.LBRACKET) {
-					this.advance(); // consume [
-					let size: number | undefined;
-					if (this.peek().type === TokenType.NUMBER_LITERAL) {
-						size = parseInt(this.advance().value, 10);
-					}
-					this.expect([TokenType.RBRACKET]);
-					paramType = { kind: "array", elementType: enumType, size };
-					paramType = this.wrapInArrayLayers(paramType);
-				} else {
-					paramType = enumType;
-				}
-			}
-			// Check for trait parameter type: Printable#p or Printable[]#items
-			else if (paramTypeToken.type === TokenType.IDENTIFIER && this.traitNames.has(paramTypeToken.value)) {
-				this.advance();
-				const traitType: TraitType = { kind: "trait", name: paramTypeToken.value };
-				if (this.peek().type === TokenType.LBRACKET) {
-					this.advance();
-					let size: number | undefined;
-					if (this.peek().type === TokenType.NUMBER_LITERAL) {
-						size = parseInt(this.advance().value, 10);
-					}
-					this.expect([TokenType.RBRACKET]);
-					paramType = { kind: "array", elementType: traitType, size };
-					paramType = this.wrapInArrayLayers(paramType);
-				} else {
-					paramType = traitType;
-				}
-			}
-			// Check for J parameter type: J#config or J[]#configs
-			else if (paramTypeToken.type === TokenType.TYPE_J) {
-				this.advance();
-				// Check for array of J
-				if (this.peek().type === TokenType.LBRACKET) {
-					this.advance(); // consume [
-					let size: number | undefined;
-					if (this.peek().type === TokenType.NUMBER_LITERAL) {
-						size = parseInt(this.advance().value, 10);
-					}
-					this.expect([TokenType.RBRACKET]);
-					paramType = { kind: "array", elementType: { kind: "j" }, size };
-					paramType = this.wrapInArrayLayers(paramType);
-				} else {
-					paramType = { kind: "j" } as JType;
-				}
-			}
-			// Check for tuple type: ti3#t or ti3[]#tuples
-			else if (this.isTupleTypeToken(paramTypeToken.type)) {
-				this.advance();
-				const tupleElementType = this.tupleTokenToElementType(paramTypeToken);
-				const tupleLength = paramTypeToken.tupleLength === "N" ? undefined : parseInt(paramTypeToken.tupleLength!, 10);
-				const tupleType: TupleType = { kind: "tuple", elementType: tupleElementType, length: tupleLength };
-				// Check for array of tuples
-				if (this.peek().type === TokenType.LBRACKET) {
-					this.advance(); // consume [
-					let size: number | undefined;
-					if (this.peek().type === TokenType.NUMBER_LITERAL) {
-						size = parseInt(this.advance().value, 10);
-					}
-					this.expect([TokenType.RBRACKET]);
-					paramType = { kind: "array", elementType: tupleType, size };
-					paramType = this.wrapInArrayLayers(paramType);
-				} else {
-					paramType = tupleType;
-				}
-			}
-			// Check for primitive type
-			else if (this.isTypeToken(paramTypeToken.type)) {
-				this.advance();
-				const baseType = this.tokenToDataType(paramTypeToken.type);
-				paramType = baseType;
-
-				// Check for array parameter: i[]#name, s[]#name, etc.
-				if (this.peek().type === TokenType.LBRACKET) {
-					this.advance(); // consume [
-					let size: number | undefined;
-
-					// Check for optional size
-					if (this.peek().type === TokenType.NUMBER_LITERAL) {
-						const sizeToken = this.advance();
-						size = parseInt(sizeToken.value, 10);
-					}
-
-					this.expect([TokenType.RBRACKET]);
-					paramType = { kind: "array", elementType: baseType, size };
-					paramType = this.wrapInArrayLayers(paramType);
-				}
-			} else {
-				throw new Error(`Expected type for parameter at line ${paramTypeToken.line}, got '${paramTypeToken.value}'`);
-			}
-
-			this.expect([TokenType.IMMUTABLE]); // Parameters are always immutable
-
-			const paramNameToken = this.expect([TokenType.IDENTIFIER]);
-
-			parameters.push({
-				dataType: paramType,
-				name: paramNameToken.value,
-			});
-		}
-
-		this.expect([TokenType.RPAREN]);
+		const parameters = this.parseParameterList();
 		this.skipNewlines();
 
-		// Parse function body - statements until ;
-		// The last expression before ; is the return value (if function has return type)
-		const body: Statement[] = [];
-		let returnExpression: Expression | null = null;
+		const { body, returnExpression } = this.parseFunctionBody(returnType);
 
-		while (this.peek().type !== TokenType.SEMICOLON && !this.isAtEnd()) {
-			this.skipNewlines();
-			if (this.peek().type === TokenType.SEMICOLON) break;
-
-			// Check if this looks like a statement or expression
-			const token = this.peek();
-
-			// These are clearly statements (not potential return expressions)
-			const nextType = this.peekNext()?.type;
-			// Check for struct/enum array variable: StructName[]~var or StructName[]#var
-			const isStructArrayDecl =
-				token.type === TokenType.IDENTIFIER &&
-				this.structNames.has(token.value) &&
-				nextType === TokenType.LBRACKET &&
-				this.isArrayVariableDeclaration();
-			const isEnumArrayDecl =
-				token.type === TokenType.IDENTIFIER &&
-				this.enumNames.has(token.value) &&
-				nextType === TokenType.LBRACKET &&
-				this.isArrayVariableDeclaration();
-			const isTraitArrayDecl =
-				token.type === TokenType.IDENTIFIER &&
-				this.traitNames.has(token.value) &&
-				nextType === TokenType.LBRACKET &&
-				this.isArrayVariableDeclaration();
-			const isStatement =
-				(this.isTypeToken(token.type) && nextType !== TokenType.FUNC) ||
-				token.type === TokenType.PRINT ||
-				token.type === TokenType.ERROR ||
-				token.type === TokenType.WHILE ||
-				token.type === TokenType.IF ||
-				token.type === TokenType.FUNC ||
-				token.type === TokenType.THROW ||
-				token.type === TokenType.BREAK ||
-				token.type === TokenType.CONTINUE ||
-				token.type === TokenType.SPAWN ||
-				token.type === TokenType.JS_BLOCK ||
-				(token.type === TokenType.IDENTIFIER && nextType === TokenType.EQUALS) ||
-				(token.type === TokenType.IDENTIFIER &&
-					(nextType === TokenType.PLUS_PLUS || nextType === TokenType.MINUS_MINUS)) ||
-				(token.type === TokenType.IDENTIFIER && this.isCompoundAssignmentToken(nextType)) ||
-				(token.type === TokenType.IDENTIFIER &&
-					this.structNames.has(token.value) &&
-					(nextType === TokenType.IMMUTABLE || nextType === TokenType.MUTABLE)) ||
-				(token.type === TokenType.IDENTIFIER &&
-					this.enumNames.has(token.value) &&
-					(nextType === TokenType.IMMUTABLE || nextType === TokenType.MUTABLE)) ||
-				(token.type === TokenType.IDENTIFIER &&
-					this.traitNames.has(token.value) &&
-					(nextType === TokenType.IMMUTABLE || nextType === TokenType.MUTABLE)) ||
-				isStructArrayDecl ||
-				isEnumArrayDecl ||
-				isTraitArrayDecl;
-
-			if (isStatement) {
-				body.push(this.parseStatement());
-			} else {
-				// Try to parse as expression (potential return value)
-				const expr = this.parseExpression();
-
-				// Check if this is followed by ; (end of function) or newline/more statements
-				this.skipNewlines();
-				if (this.peek().type === TokenType.SEMICOLON) {
-					// This is the return expression
-					if (returnType !== "void") {
-						returnExpression = expr;
-					} else {
-						// For void functions, wrap expression in ExpressionStatement
-						body.push({
-							type: "ExpressionStatement",
-							expression: expr,
-							line: token.line,
-							column: token.column,
-						});
-					}
-				} else {
-					// More statements follow, this was just an expression statement
-					body.push({
-						type: "ExpressionStatement",
-						expression: expr,
-						line: token.line,
-						column: token.column,
-					});
-				}
-			}
-		}
-
-		this.expect([TokenType.SEMICOLON]);
-		this.skipNewlines();
-
-		// Remove type parameters from scope
 		typeParameters.forEach((tp) => this.typeParamNames.delete(tp.name));
 
 		return {
 			type: "FunctionDeclaration",
-			name,
+			name: nameToken.value,
 			typeParameters,
 			parameters,
 			returnType,
@@ -2926,6 +1624,42 @@ export class Parser {
 			line: startToken.line,
 			column: startToken.column,
 		};
+	}
+
+	// Parameter list: (Type#name Type#name ...) — commas optional
+	private parseParameterList(): Parameter[] {
+		this.expect([TokenType.LPAREN]);
+		this.skipNewlines();
+		const parameters: Parameter[] = [];
+		while (this.peek().type !== TokenType.RPAREN) {
+			const dataType = this.parseType();
+			this.expect([TokenType.IMMUTABLE]); // Parameters are always immutable
+			const nameToken = this.expect([TokenType.IDENTIFIER]);
+			parameters.push({ dataType, name: nameToken.value });
+			if (this.peek().type === TokenType.COMMA) {
+				this.advance();
+			}
+			this.skipNewlines();
+		}
+		this.expect([TokenType.RPAREN]);
+		return parameters;
+	}
+
+	// Function body up to and including the closing ; — the last expression is the return value
+	private parseFunctionBody(returnType: DataType | "void"): { body: Statement[]; returnExpression: Expression | null } {
+		const { body, result } = this.parseBodyItems(() => this.peek().type === TokenType.SEMICOLON);
+		this.expect([TokenType.SEMICOLON]);
+		this.skipNewlines();
+
+		let returnExpression: Expression | null = null;
+		if (result) {
+			if (returnType !== "void") {
+				returnExpression = result;
+			} else {
+				body.push(this.resultToStatement(result));
+			}
+		}
+		return { body, returnExpression };
 	}
 
 	private parseExpressionStatement(): ExpressionStatement {
@@ -2942,66 +1676,8 @@ export class Parser {
 	}
 
 	private parseSpawnStatement(): ExpressionStatement {
-		const spawnToken = this.advance(); // consume ~>
-		const nameToken = this.expect([TokenType.IDENTIFIER]);
-
-		// Parse the function call
-		this.expect([TokenType.LPAREN]); // expect (
-		const args: FunctionArgument[] = [];
-		while (this.peek().type !== TokenType.RPAREN) {
-			if (this.peek().type === TokenType.IDENTIFIER && this.peekNext()?.type === TokenType.EQUALS) {
-				const argNameToken = this.advance();
-				this.advance(); // consume =
-				const value = this.parseExpression();
-				args.push({ name: argNameToken.value, value });
-			} else {
-				const value = this.parseExpression();
-				args.push({ value });
-			}
-			if (this.peek().type === TokenType.COMMA) {
-				this.advance();
-			}
-		}
-		this.expect([TokenType.RPAREN]); // consume )
-
-		const call: FunctionCall = {
-			type: "FunctionCall",
-			name: nameToken.value,
-			arguments: args,
-			line: nameToken.line,
-			column: nameToken.column,
-		};
-
-		let expr: Expression = {
-			type: "SpawnExpression",
-			call,
-			line: spawnToken.line,
-			column: spawnToken.column,
-		} as SpawnExpression;
-
-		// Handle method chaining: ~> func().onError(handler)
-		while (this.peek().type === TokenType.DOT) {
-			this.advance(); // consume .
-			const methodToken = this.expect([TokenType.IDENTIFIER]);
-			this.expect([TokenType.LPAREN]);
-			const methodArgs: Expression[] = [];
-			while (this.peek().type !== TokenType.RPAREN) {
-				methodArgs.push(this.parseExpression());
-				if (this.peek().type === TokenType.COMMA) {
-					this.advance();
-				}
-			}
-			this.expect([TokenType.RPAREN]);
-			expr = {
-				type: "MethodCall",
-				object: expr,
-				method: methodToken.value,
-				arguments: methodArgs,
-				line: methodToken.line,
-				column: methodToken.column,
-			} as MethodCall;
-		}
-
+		const spawnToken = this.peek();
+		const expr = this.parseSpawnExpression();
 		this.expectEndOfStatement();
 
 		return {
@@ -3014,41 +1690,15 @@ export class Parser {
 
 	// Parse statements until we hit ; (end of block)
 	private parseBlock(): Statement[] {
-		const statements: Statement[] = [];
-
-		while (this.peek().type !== TokenType.SEMICOLON && !this.isAtEnd()) {
-			this.skipNewlines();
-			if (this.peek().type === TokenType.SEMICOLON) break;
-			statements.push(this.parseStatement());
+		const { body, result } = this.parseBodyItems(() => this.peek().type === TokenType.SEMICOLON);
+		if (result) {
+			body.push(this.resultToStatement(result));
 		}
 
 		this.expect([TokenType.SEMICOLON]);
 		this.skipNewlines();
 
-		return statements;
-	}
-
-	// Parse statements until we hit :?, :, or ;
-	private parseBlockUntilElseOrEnd(): Statement[] {
-		const statements: Statement[] = [];
-
-		while (
-			this.peek().type !== TokenType.SEMICOLON &&
-			this.peek().type !== TokenType.ELSE_IF &&
-			this.peek().type !== TokenType.ELSE &&
-			!this.isAtEnd()
-		) {
-			this.skipNewlines();
-			if (
-				this.peek().type === TokenType.SEMICOLON ||
-				this.peek().type === TokenType.ELSE_IF ||
-				this.peek().type === TokenType.ELSE
-			)
-				break;
-			statements.push(this.parseStatement());
-		}
-
-		return statements;
+		return body;
 	}
 
 	// Expression parsing with operator precedence (lowest to highest):
@@ -3301,7 +1951,7 @@ export class Parser {
 
 		// Cast expressions: s(expr), i(expr), f(expr), b(expr)
 		if (this.isCastToken(token.type)) {
-			return this.parseCastExpression();
+			return this.parsePostfix(this.parseCastExpression(), token);
 		}
 
 		// Parenthesized expression or tuple literal
@@ -3328,12 +1978,12 @@ export class Parser {
 
 			// Just a parenthesized expression
 			this.expect([TokenType.RPAREN]);
-			return firstExpr;
+			return this.parsePostfix(firstExpr, token);
 		}
 
 		// Array literal: [1, 2, 3]
 		if (token.type === TokenType.LBRACKET) {
-			return this.parseArrayLiteral();
+			return this.parsePostfix(this.parseArrayLiteral(), token);
 		}
 
 		// J literal: { key: value, key2: value2 }
@@ -3343,7 +1993,21 @@ export class Parser {
 
 		// Match expression as expression: i#x = ??(val) | ... ;
 		if (token.type === TokenType.MATCH) {
-			return this.parseMatchExpression();
+			return this.parseMatchExpression(true);
+		}
+
+		// If as expression: i#x = ?(cond) a : b ;
+		if (token.type === TokenType.IF && this.peekNext()?.type === TokenType.LPAREN) {
+			const ifStmt = this.parseIfStatement(true);
+			const asMatch = this.ifToMatchExpression(ifStmt);
+			if (!asMatch) {
+				throw new ZZError(
+					`An if used as a value needs an else branch, and every branch must end with a value`,
+					token.line,
+					token.column,
+				);
+			}
+			return asMatch;
 		}
 
 		// Spawn expression: ~> functionCall()
@@ -3466,7 +2130,12 @@ export class Parser {
 				// Parse the expression
 				const lexer = new Lexer(exprContent);
 				const exprTokens = lexer.tokenize();
-				const exprParser = new Parser(exprTokens);
+				// Same known type names as the enclosing file (enum/struct names in {...})
+				const exprParser = new Parser(exprTokens, {
+					structNames: this.structNames,
+					enumNames: this.enumNames,
+					traitNames: this.traitNames,
+				});
 				const expr = exprParser.parseExpression();
 
 				parts.push({ kind: "expr", value: expr });
@@ -3527,104 +2196,76 @@ export class Parser {
 	private parseIdentifier(): Expression {
 		const token = this.advance();
 
-		let expr: Expression = {
+		const expr: Expression = {
 			type: "Identifier",
 			name: token.value,
 			line: token.line,
 			column: token.column,
 		};
+		return this.parsePostfix(expr, token);
+	}
 
-		// Handle postfix operations: function calls, struct instantiation, index access, method calls
+	// Postfix operations: function calls, struct instantiation, index access, member access, method calls.
+	// Calls only apply to a bare name; the rest also follow (expr), [..] and casts: (a + b).len()
+	private parsePostfix(start: Expression, token: Token): Expression {
+		let expr = start;
 		while (true) {
-			// Check for generic struct instantiation or function call: Name<Type>(...)
+			// Generic struct instantiation or function call: Name<Type>(...)
 			if (this.peek().type === TokenType.LT && expr.type === "Identifier") {
-				// Lookahead to check if this is Name<...>(...) pattern
 				const savedPos = this.pos;
+				let typeArgs: DataType[] | null = null;
 				try {
 					this.advance(); // consume <
-					// Try to parse type arguments
-					const typeArgs = this.parseTypeArgumentList();
-					// Check if followed by (
-					if (this.peek().type === TokenType.LPAREN) {
-						// This is a generic call - determine if struct or function
-						if (this.structNames.has((expr as Identifier).name)) {
-							// Need to re-parse as struct instantiation, but we've already consumed the type args
-							// Pass the type args we just parsed
-							const structName: string = (expr as Identifier).name;
-							this.advance(); // consume (
-							const args: FunctionArgument[] = [];
-							while (this.peek().type !== TokenType.RPAREN) {
-								// Check for named argument: name=value
-								if (this.peek().type === TokenType.IDENTIFIER && this.peekNext()?.type === TokenType.EQUALS) {
-									const argNameToken = this.advance();
-									this.expect([TokenType.EQUALS]);
-									args.push({ name: argNameToken.value, value: this.parseExpression() });
-								} else {
-									args.push({ value: this.parseExpression() });
-								}
-								if (this.peek().type === TokenType.COMMA) {
-									this.advance();
-									this.skipNewlines();
-								}
-							}
-							this.expect([TokenType.RPAREN]);
-							expr = {
-								type: "StructInstantiation",
-								structName,
-								arguments: args,
-								typeArguments: typeArgs,
-								line: token.line,
-								column: token.column,
-							};
-						} else {
-							// Function call with type arguments
-							const funcName: string = (expr as Identifier).name;
-							this.advance(); // consume (
-							const args: FunctionArgument[] = [];
-							while (this.peek().type !== TokenType.RPAREN) {
-								if (this.peek().type === TokenType.IDENTIFIER && this.peekNext()?.type === TokenType.EQUALS) {
-									const argNameToken = this.advance();
-									this.expect([TokenType.EQUALS]);
-									args.push({ name: argNameToken.value, value: this.parseExpression() });
-								} else {
-									args.push({ value: this.parseExpression() });
-								}
-								if (this.peek().type === TokenType.COMMA) {
-									this.advance();
-									this.skipNewlines();
-								}
-							}
-							this.expect([TokenType.RPAREN]);
-							expr = {
-								type: "FunctionCall",
-								name: funcName,
-								arguments: args,
-								typeArguments: typeArgs,
-								line: token.line,
-								column: token.column,
-							};
-						}
-					} else {
-						// Not followed by (, backtrack - it's a comparison
-						this.pos = savedPos;
-						break;
-					}
-				} catch (e) {
-					// Failed to parse type arguments, backtrack - it's a comparison
+					typeArgs = this.parseTypeArgumentList();
+				} catch {
+					typeArgs = null;
+				}
+				if (!typeArgs || this.peek().type !== TokenType.LPAREN) {
+					// Not Name<...>(...): it's a comparison
 					this.pos = savedPos;
 					break;
 				}
-			} else if (this.peek().type === TokenType.LPAREN) {
-				if (expr.type === "Identifier") {
-					// Check if this is a struct instantiation: StructName(...)
-					if (this.structNames.has((expr as Identifier).name)) {
-						expr = this.parseStructInstantiation(token);
-					} else {
-						// Regular function call
-						expr = this.parseFunctionCall(token);
-					}
+				const name: string = (expr as Identifier).name;
+				const args = this.parseCallArguments();
+				if (this.structNames.has(name)) {
+					expr = {
+						type: "StructInstantiation",
+						structName: name,
+						arguments: args,
+						typeArguments: typeArgs,
+						line: token.line,
+						column: token.column,
+					};
 				} else {
-					break;
+					expr = {
+						type: "FunctionCall",
+						name,
+						arguments: args,
+						typeArguments: typeArgs,
+						line: token.line,
+						column: token.column,
+					};
+				}
+			} else if (this.peek().type === TokenType.LPAREN) {
+				if (expr.type !== "Identifier") break;
+				const name: string = (expr as Identifier).name;
+				const args = this.parseCallArguments();
+				if (this.structNames.has(name)) {
+					expr = {
+						type: "StructInstantiation",
+						structName: name,
+						arguments: args,
+						line: token.line,
+						column: token.column,
+					};
+				} else {
+					expr = {
+						type: "FunctionCall",
+						name,
+						arguments: args,
+						line: token.line,
+						column: token.column,
+					};
 				}
 			} else if (this.peek().type === TokenType.LBRACKET) {
 				// Index access: arr[0]
@@ -3639,50 +2280,45 @@ export class Parser {
 					column: token.column,
 				};
 			} else if (this.peek().type === TokenType.DOT) {
-				// Property access or method call: obj.prop or obj.method()
+				// Property access, method call, or enum variant: obj.prop, obj.method(), Color.Red, Msg.Set(x)
 				this.advance(); // consume .
 				const memberToken = this.expect([TokenType.IDENTIFIER]);
 
-				// Check if it's a method call (followed by parentheses)
-				if (this.peek().type === TokenType.LPAREN) {
-					this.advance(); // consume (
-					const args: Expression[] = [];
-					while (this.peek().type !== TokenType.RPAREN) {
-						args.push(this.parseExpression());
-						if (this.peek().type === TokenType.COMMA) {
-							this.advance();
-						}
-					}
-					this.expect([TokenType.RPAREN]);
-
-					expr = {
-						type: "MethodCall",
-						object: expr,
-						method: memberToken.value,
-						arguments: args,
+				if (expr.type === "Identifier" && this.enumNames.has((expr as Identifier).name)) {
+					const access: EnumAccess = {
+						type: "EnumAccess",
+						enumName: (expr as Identifier).name,
+						variant: memberToken.value,
 						line: token.line,
 						column: token.column,
 					};
-				} else {
-					// Check if this is an enum access: Color.Red
-					if (expr.type === "Identifier" && this.enumNames.has((expr as Identifier).name)) {
-						expr = {
-							type: "EnumAccess",
-							enumName: (expr as Identifier).name,
-							variant: memberToken.value,
-							line: token.line,
-							column: token.column,
-						} as EnumAccess;
-					} else {
-						// Property access (no parentheses) - could be struct field access
-						expr = {
-							type: "MemberExpression",
-							object: expr,
-							property: memberToken.value,
-							line: token.line,
-							column: token.column,
-						};
+					if (this.peek().type === TokenType.LPAREN) {
+						access.arguments = this.parseCallArguments().map((a) => a.value);
 					}
+					expr = access;
+				} else if (this.peek().type === TokenType.LPAREN) {
+					const args = this.parseCallArguments();
+					const call: MethodCall = {
+						type: "MethodCall",
+						object: expr,
+						method: memberToken.value,
+						arguments: args.filter((a) => !a.name).map((a) => a.value),
+						line: token.line,
+						column: token.column,
+					};
+					const named = args.filter((a) => a.name);
+					if (named.length > 0) {
+						call.namedArguments = named.map((a) => ({ name: a.name!, value: a.value }));
+					}
+					expr = call;
+				} else {
+					expr = {
+						type: "MemberExpression",
+						object: expr,
+						property: memberToken.value,
+						line: token.line,
+						column: token.column,
+					};
 				}
 			} else {
 				break;
@@ -3692,47 +2328,30 @@ export class Parser {
 		return expr;
 	}
 
-	private parseStructInstantiation(nameToken: Token): StructInstantiation {
-		// Check for type arguments before (: StructName<T>(...)
-		let typeArguments: DataType[] | undefined;
-		if (this.peek().type === TokenType.LT) {
-			this.advance(); // consume <
-			typeArguments = this.parseTypeArgumentList();
-		}
-
-		this.advance(); // consume (
-
+	// Call arguments: ( [name=]expr, [name=]expr, ... ) — newlines allowed between arguments
+	private parseCallArguments(): FunctionArgument[] {
+		this.expect([TokenType.LPAREN]);
+		this.skipNewlines();
 		const args: FunctionArgument[] = [];
-
 		while (this.peek().type !== TokenType.RPAREN) {
-			// Check for named argument: name=value
 			if (this.peek().type === TokenType.IDENTIFIER && this.peekNext()?.type === TokenType.EQUALS) {
 				const argNameToken = this.advance();
 				this.advance(); // consume =
-				const value = this.parseExpression();
-				args.push({ name: argNameToken.value, value });
+				this.skipNewlines();
+				args.push({ name: argNameToken.value, value: this.parseExpression() });
 			} else {
-				// Positional argument
-				const value = this.parseExpression();
-				args.push({ value });
+				args.push({ value: this.parseExpression() });
 			}
-
-			// Optional comma between arguments
+			this.skipNewlines();
 			if (this.peek().type === TokenType.COMMA) {
 				this.advance();
+				this.skipNewlines();
+			} else if (this.peek().type !== TokenType.RPAREN) {
+				throw new ZZError(`Expected ',' or ')' in argument list, got '${this.peek().value}'`, this.peek().line, this.peek().column);
 			}
 		}
-
 		this.expect([TokenType.RPAREN]);
-
-		return {
-			type: "StructInstantiation",
-			structName: nameToken.value,
-			arguments: args,
-			typeArguments,
-			line: nameToken.line,
-			column: nameToken.column,
-		};
+		return args;
 	}
 
 	private parseArrayLiteral(): ArrayLiteral {
@@ -3762,41 +2381,6 @@ export class Parser {
 			elements,
 			line: token.line,
 			column: token.column,
-		};
-	}
-
-	private parseFunctionCall(nameToken: Token): FunctionCall {
-		this.advance(); // consume (
-
-		const args: FunctionArgument[] = [];
-
-		while (this.peek().type !== TokenType.RPAREN) {
-			// Check for named argument: name=value
-			if (this.peek().type === TokenType.IDENTIFIER && this.peekNext()?.type === TokenType.EQUALS) {
-				const argNameToken = this.advance();
-				this.advance(); // consume =
-				const value = this.parseExpression();
-				args.push({ name: argNameToken.value, value });
-			} else {
-				// Positional argument
-				const value = this.parseExpression();
-				args.push({ value });
-			}
-
-			// Optional comma between arguments
-			if (this.peek().type === TokenType.COMMA) {
-				this.advance();
-			}
-		}
-
-		this.expect([TokenType.RPAREN]);
-
-		return {
-			type: "FunctionCall",
-			name: nameToken.value,
-			arguments: args,
-			line: nameToken.line,
-			column: nameToken.column,
 		};
 	}
 
@@ -3890,14 +2474,18 @@ export class Parser {
 	private parseTypeArgumentList(): DataType[] {
 		const typeArgs: DataType[] = [];
 
-		while (this.peek().type !== TokenType.GT) {
-			typeArgs.push(this.parseTypeExpression());
-
+		while (true) {
+			if (this.peek().type === TokenType.CONTINUE) this.splitShiftToken();
+			if (this.peek().type === TokenType.GT) break;
+			typeArgs.push(this.parseType());
 			if (this.peek().type === TokenType.COMMA) {
 				this.advance();
 				this.skipNewlines();
-			} else if (this.peek().type !== TokenType.GT) {
-				throw new Error(`Expected ',' or '>' in type argument list at line ${this.peek().line}`);
+			} else {
+				if (this.peek().type === TokenType.CONTINUE) this.splitShiftToken();
+				if (this.peek().type !== TokenType.GT) {
+					throw new ZZError(`Expected ',' or '>' in type argument list`, this.peek().line, this.peek().column);
+				}
 			}
 		}
 
@@ -3905,220 +2493,256 @@ export class Parser {
 		return typeArgs;
 	}
 
-	// Parse a type expression: primitive, struct name, enum name, tuple type, type param, or array
-	private parseTypeExpression(): DataType {
+	// A `>>` token closing nested type arguments (Stack<Stack<i>>) is really two `>` tokens
+	private splitShiftToken(offset: number = 0): void {
+		const t = this.tokens[this.pos + offset];
+		this.tokens.splice(
+			this.pos + offset,
+			1,
+			{ ...t, type: TokenType.GT, value: ">" },
+			{ ...t, type: TokenType.GT, value: ">", column: t.column + 1 },
+		);
+	}
+
+	// ---------------------------------------------------------------------------
+	// Types
+	//
+	//   Type     := Atom Suffix* ( 'Z' FnParams Suffix* )*        i Z(i) is "function i -> i"
+	//   Atom     := s | i | f | b | J | tuple | TypeParam | Trait
+	//             | Struct TypeArgs? | Enum TypeArgs?
+	//             | '{' Type ':' Type '}'                          map
+	//             | 'Z' FnParams                                   void function
+	//   FnParams := '(' [ Type (','? Type)* ] ')'
+	//   Suffix   := '[' NUMBER? ']'
+	// ---------------------------------------------------------------------------
+
+	parseType(): DataType {
+		let type = this.parseArraySuffixes(this.parseTypeAtom());
+		while (this.peek().type === TokenType.FUNC && this.peekNext()?.type === TokenType.LPAREN) {
+			this.advance(); // consume Z
+			const params = this.parseFnTypeParams();
+			type = this.parseArraySuffixes({ kind: "function", params, returnType: type } as FunctionType);
+		}
+		return type;
+	}
+
+	private parseTypeAtom(): DataType {
 		const token = this.peek();
 
-		// Type parameter (if in scope)
-		if (token.type === TokenType.IDENTIFIER && this.typeParamNames.has(token.value)) {
-			const paramName = this.advance().value;
-			let dataType: DataType = { kind: "typeParameter", name: paramName };
-
-			// Check for array: T[]
-			if (this.peek().type === TokenType.LBRACKET) {
-				this.advance();
-				let size: number | undefined;
-				if (this.peek().type === TokenType.NUMBER_LITERAL) {
-					size = parseInt(this.advance().value, 10);
-				}
-				this.expect([TokenType.RBRACKET]);
-				dataType = { kind: "array", elementType: dataType, size };
-				dataType = this.wrapInArrayLayers(dataType);
-			}
-
-			return dataType;
+		if (token.type === TokenType.FUNC && this.peekNext()?.type === TokenType.LPAREN) {
+			this.advance(); // consume Z
+			return { kind: "function", params: this.parseFnTypeParams(), returnType: "void" } as FunctionType;
 		}
 
-		// Struct or enum type
-		if (token.type === TokenType.IDENTIFIER) {
+		if (token.type === TokenType.LBRACE) {
+			this.advance(); // consume {
+			const keyType = this.parseType();
+			this.expect([TokenType.ELSE]); // :
+			const valueType = this.parseType();
+			this.expect([TokenType.RBRACE]);
+			return { kind: "map", keyType, valueType } as MapType;
+		}
+
+		if (token.type === TokenType.TYPE_J) {
 			this.advance();
+			return { kind: "j" } as JType;
+		}
 
-			// Check for primitive type names (s, i, f, b) and J appearing as identifiers
-			if (token.value === "s" || token.value === "i" || token.value === "f" || token.value === "b" || token.value === "J") {
-				// Handle J type
-				if (token.value === "J") {
-					const jType: JType = { kind: "j" };
+		if (this.isTupleTypeToken(token.type)) {
+			this.advance();
+			const elementType = this.tupleTokenToElementType(token);
+			const length = token.tupleLength === "N" ? undefined : parseInt(token.tupleLength!, 10);
+			return { kind: "tuple", elementType, length };
+		}
 
-					// Check for array: J[]
-					if (this.peek().type === TokenType.LBRACKET) {
-						this.advance();
-						let size: number | undefined;
-						if (this.peek().type === TokenType.NUMBER_LITERAL) {
-							size = parseInt(this.advance().value, 10);
-						}
-						this.expect([TokenType.RBRACKET]);
-						return this.wrapInArrayLayers({ kind: "array", elementType: jType, size });
-					}
+		if (this.isTypeToken(token.type)) {
+			this.advance();
+			return this.tokenToDataType(token.type);
+		}
 
-					return jType;
-				}
-
-				// Handle primitive types
-				let primitiveType: PrimitiveType;
-				switch (token.value) {
-					case "s":
-						primitiveType = "string";
-						break;
-					case "i":
-						primitiveType = "int";
-						break;
-					case "f":
-						primitiveType = "float";
-						break;
-					case "b":
-						primitiveType = "bool";
-						break;
-					default:
-						throw new Error(`Unexpected primitive type: ${token.value}`);
-				}
-
-				// Check for array: i[]
-				if (this.peek().type === TokenType.LBRACKET) {
-					this.advance();
-					let size: number | undefined;
-					if (this.peek().type === TokenType.NUMBER_LITERAL) {
-						size = parseInt(this.advance().value, 10);
-					}
-					this.expect([TokenType.RBRACKET]);
-					return this.wrapInArrayLayers({ kind: "array", elementType: primitiveType, size });
-				}
-
-				return primitiveType;
+		if (token.type === TokenType.IDENTIFIER) {
+			if (this.typeParamNames.has(token.value)) {
+				this.advance();
+				return { kind: "typeParameter", name: token.value };
 			}
-
+			const primitive = PRIMITIVE_IDENT_TYPES[token.value];
+			if (primitive) {
+				this.advance();
+				return primitive;
+			}
 			if (this.structNames.has(token.value)) {
-				let structType: StructType = { kind: "struct", name: token.value };
-
-				// Check for type arguments: StructName<Type, Type>
+				this.advance();
+				const structType: StructType = { kind: "struct", name: token.value };
 				if (this.peek().type === TokenType.LT) {
 					this.advance(); // consume <
 					structType.typeArguments = this.parseTypeArgumentList();
 				}
-
-				// Check for array: StructName<T>[]
-				if (this.peek().type === TokenType.LBRACKET) {
-					this.advance();
-					let size: number | undefined;
-					if (this.peek().type === TokenType.NUMBER_LITERAL) {
-						size = parseInt(this.advance().value, 10);
-					}
-					this.expect([TokenType.RBRACKET]);
-					return this.wrapInArrayLayers({ kind: "array", elementType: structType, size });
-				}
-
 				return structType;
-			} else if (this.enumNames.has(token.value)) {
-				const enumType: EnumType = { kind: "enum", name: token.value };
-
-				// Check for array
-				if (this.peek().type === TokenType.LBRACKET) {
-					this.advance();
-					let size: number | undefined;
-					if (this.peek().type === TokenType.NUMBER_LITERAL) {
-						size = parseInt(this.advance().value, 10);
-					}
-					this.expect([TokenType.RBRACKET]);
-					return this.wrapInArrayLayers({ kind: "array", elementType: enumType, size });
-				}
-
-				return enumType;
-			} else if (this.traitNames.has(token.value)) {
-				const traitType: TraitType = { kind: "trait", name: token.value };
-
-				if (this.peek().type === TokenType.LBRACKET) {
-					this.advance();
-					let size: number | undefined;
-					if (this.peek().type === TokenType.NUMBER_LITERAL) {
-						size = parseInt(this.advance().value, 10);
-					}
-					this.expect([TokenType.RBRACKET]);
-					return this.wrapInArrayLayers({ kind: "array", elementType: traitType, size });
-				}
-
-				return traitType;
-			} else {
-				throw new Error(`Unknown type '${token.value}' at line ${token.line}`);
 			}
-		}
-
-		// Primitive, J, or tuple type
-		if (this.isTypeToken(token.type)) {
-			this.advance();
-
-			if (token.type === TokenType.TYPE_J) {
-				return { kind: "j" } as JType;
-			}
-
-			if (this.isTupleTypeToken(token.type)) {
-				const elementType = this.tupleTokenToElementType(token);
-				const length = token.tupleLength === "N" ? undefined : parseInt(token.tupleLength!, 10);
-				return { kind: "tuple", elementType, length };
-			}
-
-			const baseType = this.tokenToDataType(token.type);
-
-			// Check for array
-			if (this.peek().type === TokenType.LBRACKET) {
+			if (this.enumNames.has(token.value)) {
 				this.advance();
-				let size: number | undefined;
-				if (this.peek().type === TokenType.NUMBER_LITERAL) {
-					size = parseInt(this.advance().value, 10);
+				const enumType: EnumType = { kind: "enum", name: token.value };
+				if (this.peek().type === TokenType.LT) {
+					this.advance(); // consume <
+					enumType.typeArguments = this.parseTypeArgumentList();
 				}
-				this.expect([TokenType.RBRACKET]);
-				return this.wrapInArrayLayers({ kind: "array", elementType: baseType, size });
+				return enumType;
 			}
-
-			return baseType;
+			if (this.traitNames.has(token.value)) {
+				this.advance();
+				return { kind: "trait", name: token.value } as TraitType;
+			}
+			throw new ZZError(`Unknown type '${token.value}'`, token.line, token.column);
 		}
 
-		throw new Error(`Expected type at line ${token.line}`);
+		throw new ZZError(`Expected a type, got '${token.value}'`, token.line, token.column);
 	}
 
-	// Speculatively check if current position starts with < Type [, Type]* > followed by one of expectedTokens
-	// Used for disambiguating StructName<Type>#var from comparison
-	private isGenericTypeArgsFollowedBy(expectedTokens: TokenType[]): boolean {
-		const savedPos = this.pos;
-
-		try {
-			// Check if current position has <
-			if (this.peek().type !== TokenType.LT) {
-				return false;
+	private parseFnTypeParams(): DataType[] {
+		this.expect([TokenType.LPAREN]);
+		this.skipNewlines();
+		const params: DataType[] = [];
+		while (this.peek().type !== TokenType.RPAREN) {
+			params.push(this.parseType());
+			// Optional documentation name: Z(i#x, i#y)
+			if (this.peek().type === TokenType.IMMUTABLE) {
+				this.advance();
+				this.expect([TokenType.IDENTIFIER]);
 			}
-			this.advance(); // consume <
-
-			// Scan type arguments
-			while (this.peek().type !== TokenType.GT && this.peek().type !== TokenType.EOF) {
-				// Skip tokens that look like types
-				if (
-					this.isTypeToken(this.peek().type) ||
-					this.peek().type === TokenType.IDENTIFIER ||
-					this.peek().type === TokenType.COMMA ||
-					this.peek().type === TokenType.LBRACKET ||
-					this.peek().type === TokenType.RBRACKET ||
-					this.peek().type === TokenType.NUMBER_LITERAL
-				) {
-					this.advance();
-				} else {
-					// Not a type-like token, probably not type args
-					this.pos = savedPos;
-					return false;
-				}
+			if (this.peek().type === TokenType.COMMA) {
+				this.advance();
 			}
-
-			if (this.peek().type !== TokenType.GT) {
-				this.pos = savedPos;
-				return false;
-			}
-			this.advance(); // consume >
-
-			// Check if followed by expected token
-			const result = expectedTokens.includes(this.peek().type);
-			this.pos = savedPos;
-			return result;
-		} catch {
-			this.pos = savedPos;
-			return false;
+			this.skipNewlines();
 		}
+		this.expect([TokenType.RPAREN]);
+		return params;
+	}
+
+	private parseArraySuffixes(type: DataType): DataType {
+		let result = type;
+		while (this.peek().type === TokenType.LBRACKET) {
+			this.advance(); // consume [
+			let size: number | undefined;
+			if (this.peek().type === TokenType.NUMBER_LITERAL) {
+				size = parseInt(this.advance().value, 10);
+			}
+			this.expect([TokenType.RBRACKET]);
+			result = { kind: "array", elementType: result as any, size };
+		}
+		return result;
+	}
+
+	// Speculative scan mirroring parseType(), starting `offset` tokens ahead. Returns the offset just
+	// past the type, or -1 if the tokens there are not a type. Never moves this.pos.
+	private scanType(offset: number): number {
+		let i = this.scanTypeAtom(offset);
+		if (i < 0) return -1;
+		i = this.scanArraySuffixes(i);
+		while (this.tokenAt(i)?.type === TokenType.FUNC && this.tokenAt(i + 1)?.type === TokenType.LPAREN) {
+			i = this.scanFnTypeParams(i + 1);
+			if (i < 0) return -1;
+			i = this.scanArraySuffixes(i);
+		}
+		return i;
+	}
+
+	private tokenAt(offset: number): Token | undefined {
+		return this.tokens[this.pos + offset];
+	}
+
+	private scanTypeAtom(i: number): number {
+		const t = this.tokenAt(i);
+		if (!t) return -1;
+
+		if (t.type === TokenType.FUNC) {
+			return this.tokenAt(i + 1)?.type === TokenType.LPAREN ? this.scanFnTypeParams(i + 1) : -1;
+		}
+		if (t.type === TokenType.LBRACE) {
+			let j = this.scanType(i + 1);
+			if (j < 0 || this.tokenAt(j)?.type !== TokenType.ELSE) return -1;
+			j = this.scanType(j + 1);
+			if (j < 0 || this.tokenAt(j)?.type !== TokenType.RBRACE) return -1;
+			return j + 1;
+		}
+		if (this.isTypeToken(t.type)) return i + 1;
+		if (t.type === TokenType.IDENTIFIER) {
+			if (this.typeParamNames.has(t.value) || PRIMITIVE_IDENT_TYPES[t.value] || this.traitNames.has(t.value)) return i + 1;
+			if (this.structNames.has(t.value) || this.enumNames.has(t.value)) {
+				return this.tokenAt(i + 1)?.type === TokenType.LT ? this.scanTypeArgs(i + 1) : i + 1;
+			}
+		}
+		return -1;
+	}
+
+	private scanTypeArgs(i: number): number {
+		// tokenAt(i) is <
+		let j = i + 1;
+		while (true) {
+			j = this.scanType(j);
+			if (j < 0) return -1;
+			const t = this.tokenAt(j)?.type;
+			if (t === TokenType.COMMA) {
+				j++;
+				continue;
+			}
+			if (t === TokenType.CONTINUE) {
+				this.splitShiftToken(j);
+				return j + 1;
+			}
+			return t === TokenType.GT ? j + 1 : -1;
+		}
+	}
+
+	private scanFnTypeParams(i: number): number {
+		// tokenAt(i) is (
+		let j = i + 1;
+		while (this.tokenAt(j)?.type === TokenType.NEWLINE) j++;
+		while (this.tokenAt(j)?.type !== TokenType.RPAREN) {
+			j = this.scanType(j);
+			if (j < 0) return -1;
+			if (this.tokenAt(j)?.type === TokenType.IMMUTABLE && this.tokenAt(j + 1)?.type === TokenType.IDENTIFIER) j += 2;
+			if (this.tokenAt(j)?.type === TokenType.COMMA) j++;
+			while (this.tokenAt(j)?.type === TokenType.NEWLINE) j++;
+			if (j >= this.tokens.length - this.pos) return -1;
+		}
+		return j + 1;
+	}
+
+	private scanArraySuffixes(i: number): number {
+		while (this.tokenAt(i)?.type === TokenType.LBRACKET) {
+			let j = i + 1;
+			if (this.tokenAt(j)?.type === TokenType.NUMBER_LITERAL) j++;
+			if (this.tokenAt(j)?.type !== TokenType.RBRACKET) return i;
+			i = j + 1;
+		}
+		return i;
+	}
+
+	// Is there a typed declaration `offset` tokens ahead? `T#x`/`T~x` is a variable, `T Z name(` a function.
+	private typedDeclarationKind(offset: number): "variable" | "function" | null {
+		const end = this.scanType(offset);
+		if (end < 0) return null;
+		const after = this.tokenAt(end)?.type;
+		if (after === TokenType.IMMUTABLE || after === TokenType.MUTABLE) return "variable";
+		if (after === TokenType.FUNC && this.tokenAt(end + 1)?.type === TokenType.IDENTIFIER) return "function";
+		return null;
+	}
+
+	// At `<`: does a generic function declaration follow? (<T> R Z name or <T> Z name)
+	private isGenericFunctionStart(): boolean {
+		let lookAhead = 1;
+		let depth = 1;
+		while (this.pos + lookAhead < this.tokens.length && depth > 0) {
+			const t = this.tokens[this.pos + lookAhead];
+			if (t.type === TokenType.LT) depth++;
+			else if (t.type === TokenType.GT) depth--;
+			else if (t.type === TokenType.NEWLINE || t.type === TokenType.SEMICOLON) return false;
+			lookAhead++;
+		}
+		while (this.tokens[this.pos + lookAhead]?.type === TokenType.NEWLINE) lookAhead++;
+		const after = this.tokens[this.pos + lookAhead];
+		if (!after) return false;
+		return after.type === TokenType.FUNC || this.isTypeToken(after.type) || after.type === TokenType.IDENTIFIER || after.type === TokenType.LBRACE;
 	}
 
 	// Parse compile-time expression: ${expr}
@@ -4141,179 +2765,16 @@ export class Parser {
 	// Parse compile-time function declaration: $Z name(params) body;
 	private parseCompTimeFunctionDeclaration(): CompTimeFunctionDeclaration {
 		const startToken = this.advance(); // consume $Z
-		let returnType: DataType | "void" = "void";
 
-		// Check for return type before function name
-		// $Z is followed optionally by a return type, then the function name
-		// e.g., $Z i factorial(i#n) or $Z myFunc()
-		if (this.peek().type === TokenType.TYPE_J) {
-			this.advance();
-			returnType = { kind: "j" } as JType;
-		} else if (this.isTypeToken(this.peek().type)) {
-			const typeToken = this.advance();
-			if (this.isTupleTypeToken(typeToken.type)) {
-				const elementType = this.tupleTokenToElementType(typeToken);
-				const length = typeToken.tupleLength === "N" ? undefined : parseInt(typeToken.tupleLength!, 10);
-				returnType = { kind: "tuple", elementType, length };
-			} else {
-				const baseType = this.tokenToDataType(typeToken.type);
-				if (this.peek().type === TokenType.LBRACKET) {
-					this.advance();
-					let size: number | undefined;
-					if (this.peek().type === TokenType.NUMBER_LITERAL) {
-						size = parseInt(this.advance().value, 10);
-					}
-					this.expect([TokenType.RBRACKET]);
-					returnType = { kind: "array", elementType: baseType, size };
-					returnType = this.wrapInArrayLayers(returnType);
-				} else {
-					returnType = baseType;
-				}
-			}
-		} else if (this.peek().type === TokenType.IDENTIFIER && this.enumNames.has(this.peek().value)) {
-			returnType = { kind: "enum", name: this.advance().value };
-		} else if (this.peek().type === TokenType.IDENTIFIER && this.structNames.has(this.peek().value)) {
-			returnType = { kind: "struct", name: this.advance().value };
-		} else if (this.peek().type === TokenType.IDENTIFIER && this.traitNames.has(this.peek().value)) {
-			returnType = { kind: "trait", name: this.advance().value };
-		} else if (this.peek().type === TokenType.IDENTIFIER) {
-			// Handle case where single-letter type (i, s, f, b) is tokenized as IDENTIFIER
-			// This happens because the lexer doesn't know it's followed by a function name
-			const token = this.peek();
-			if (["i", "s", "f", "b"].includes(token.value) && token.value.length === 1) {
-				this.advance();
-				switch (token.value) {
-					case "i": returnType = "int"; break;
-					case "s": returnType = "string"; break;
-					case "f": returnType = "float"; break;
-					case "b": returnType = "bool"; break;
-				}
-			}
+		// Optional return type before the function name: $Z i factorial(i#n) or $Z myFunc()
+		let returnType: DataType | "void" = "void";
+		if (!(this.peek().type === TokenType.IDENTIFIER && this.peekNext()?.type === TokenType.LPAREN)) {
+			returnType = this.parseType();
 		}
 
-		// Function name
 		const nameToken = this.expect([TokenType.IDENTIFIER]);
 		const name = nameToken.value;
-
-		// Parameters
-		this.expect([TokenType.LPAREN]);
-		const parameters: Parameter[] = [];
-
-		while (this.peek().type !== TokenType.RPAREN) {
-			let paramType: DataType;
-			const paramTypeToken = this.peek();
-
-			// Check for type parameter: T#item or T[]#items
-			if (paramTypeToken.type === TokenType.IDENTIFIER && this.typeParamNames.has(paramTypeToken.value)) {
-				this.advance();
-				paramType = { kind: "typeParameter", name: paramTypeToken.value };
-
-				// Check for array of type param: T[]
-				if (this.peek().type === TokenType.LBRACKET) {
-					this.advance();
-					let size: number | undefined;
-					if (this.peek().type === TokenType.NUMBER_LITERAL) {
-						size = parseInt(this.advance().value, 10);
-					}
-					this.expect([TokenType.RBRACKET]);
-					paramType = { kind: "array", elementType: paramType, size };
-					paramType = this.wrapInArrayLayers(paramType);
-				}
-			}
-			// Check for struct parameter type: Person#p or Person[]#people
-			else if (paramTypeToken.type === TokenType.IDENTIFIER && this.structNames.has(paramTypeToken.value)) {
-				this.advance();
-				const structType: StructType = { kind: "struct", name: paramTypeToken.value };
-				if (this.peek().type === TokenType.LBRACKET) {
-					this.advance();
-					let size: number | undefined;
-					if (this.peek().type === TokenType.NUMBER_LITERAL) {
-						size = parseInt(this.advance().value, 10);
-					}
-					this.expect([TokenType.RBRACKET]);
-					paramType = { kind: "array", elementType: structType, size };
-					paramType = this.wrapInArrayLayers(paramType);
-				} else {
-					paramType = structType;
-				}
-			}
-			// Check for enum parameter type: Color#c or Color[]#colors
-			else if (paramTypeToken.type === TokenType.IDENTIFIER && this.enumNames.has(paramTypeToken.value)) {
-				this.advance();
-				const enumType: EnumType = { kind: "enum", name: paramTypeToken.value };
-				if (this.peek().type === TokenType.LBRACKET) {
-					this.advance();
-					let size: number | undefined;
-					if (this.peek().type === TokenType.NUMBER_LITERAL) {
-						size = parseInt(this.advance().value, 10);
-					}
-					this.expect([TokenType.RBRACKET]);
-					paramType = { kind: "array", elementType: enumType, size };
-					paramType = this.wrapInArrayLayers(paramType);
-				} else {
-					paramType = enumType;
-				}
-			}
-			// Check for J parameter type: J#config or J[]#configs
-			else if (paramTypeToken.type === TokenType.TYPE_J) {
-				this.advance();
-				if (this.peek().type === TokenType.LBRACKET) {
-					this.advance();
-					let size: number | undefined;
-					if (this.peek().type === TokenType.NUMBER_LITERAL) {
-						size = parseInt(this.advance().value, 10);
-					}
-					this.expect([TokenType.RBRACKET]);
-					paramType = { kind: "array", elementType: { kind: "j" }, size };
-					paramType = this.wrapInArrayLayers(paramType);
-				} else {
-					paramType = { kind: "j" } as JType;
-				}
-			}
-			// Check for tuple type: ti3#t or ti3[]#tuples
-			else if (this.isTupleTypeToken(paramTypeToken.type)) {
-				this.advance();
-				const tupleElementType = this.tupleTokenToElementType(paramTypeToken);
-				const tupleLength = paramTypeToken.tupleLength === "N" ? undefined : parseInt(paramTypeToken.tupleLength!, 10);
-				const tupleType: TupleType = { kind: "tuple", elementType: tupleElementType, length: tupleLength };
-				if (this.peek().type === TokenType.LBRACKET) {
-					this.advance();
-					let size: number | undefined;
-					if (this.peek().type === TokenType.NUMBER_LITERAL) {
-						size = parseInt(this.advance().value, 10);
-					}
-					this.expect([TokenType.RBRACKET]);
-					paramType = { kind: "array", elementType: tupleType, size };
-					paramType = this.wrapInArrayLayers(paramType);
-				} else {
-					paramType = tupleType;
-				}
-			}
-			// Check for primitive type
-			else if (this.isTypeToken(paramTypeToken.type)) {
-				this.advance();
-				const baseType = this.tokenToDataType(paramTypeToken.type);
-				paramType = baseType;
-				if (this.peek().type === TokenType.LBRACKET) {
-					this.advance();
-					let size: number | undefined;
-					if (this.peek().type === TokenType.NUMBER_LITERAL) {
-						size = parseInt(this.advance().value, 10);
-					}
-					this.expect([TokenType.RBRACKET]);
-					paramType = { kind: "array", elementType: baseType, size };
-					paramType = this.wrapInArrayLayers(paramType);
-				}
-			} else {
-				throw new Error(`Expected parameter type at line ${paramTypeToken.line}, column ${paramTypeToken.column}`);
-			}
-
-			this.expect([TokenType.IMMUTABLE]); // Compile-time function params are always immutable
-			const paramNameToken = this.expect([TokenType.IDENTIFIER]);
-			parameters.push({ dataType: paramType, name: paramNameToken.value });
-		}
-
-		this.expect([TokenType.RPAREN]);
+		const parameters = this.parseParameterList();
 		this.skipNewlines();
 
 		// Function body
@@ -4327,6 +2788,7 @@ export class Parser {
 			// Check if this could be a return expression (last thing before ;)
 			const savedPos = this.pos;
 			const potentialExpr = this.tryParseExpression();
+			if (potentialExpr) this.skipNewlines();
 
 			if (potentialExpr && this.peek().type === TokenType.SEMICOLON) {
 				returnExpression = potentialExpr;
@@ -4389,9 +2851,16 @@ export class Parser {
 		return this.advance();
 	}
 
+	// A statement ends at a newline, or right before the token that closes its block
+	// (`;`, a match arm's `|`, or an if's `:` / `:?`), so one-liners work: ?(x) y = 1 ;
 	private expectEndOfStatement(): void {
 		const token = this.peek();
-		if (token.type !== TokenType.NEWLINE && token.type !== TokenType.EOF) {
+		const closesBlock =
+			token.type === TokenType.SEMICOLON ||
+			token.type === TokenType.PIPE ||
+			token.type === TokenType.ELSE ||
+			token.type === TokenType.ELSE_IF;
+		if (token.type !== TokenType.NEWLINE && token.type !== TokenType.EOF && !closesBlock) {
 			throw new ZZError(`Expected end of statement`, token.line, token.column);
 		}
 		this.skipNewlines();
@@ -4401,54 +2870,6 @@ export class Parser {
 		while (this.peek()?.type === TokenType.NEWLINE) {
 			this.advance();
 		}
-	}
-
-	// Wrap a type in zero or more levels of array nesting by consuming consecutive []
-	private wrapInArrayLayers(baseType: DataType): DataType {
-		let result = baseType;
-		while (this.peek().type === TokenType.LBRACKET) {
-			this.advance(); // consume [
-			let size: number | undefined;
-			if (this.peek().type === TokenType.NUMBER_LITERAL) {
-				size = parseInt(this.advance().value, 10);
-			}
-			this.expect([TokenType.RBRACKET]);
-			result = { kind: "array", elementType: result as any, size };
-			result = this.wrapInArrayLayers(result);
-		}
-		return result;
-	}
-
-	// Skip consecutive [] pairs in lookahead (for multi-dimensional arrays)
-	private skipArrayBracketsLookahead(startOffset: number): number {
-		let lookAhead = startOffset;
-		while (this.tokens[this.pos + lookAhead]?.type === TokenType.LBRACKET) {
-			lookAhead++; // skip [
-			if (this.tokens[this.pos + lookAhead]?.type === TokenType.NUMBER_LITERAL) lookAhead++;
-			if (this.tokens[this.pos + lookAhead]?.type === TokenType.RBRACKET) lookAhead++;
-		}
-		return lookAhead;
-	}
-
-	// Check if current position starts an array variable declaration (Type[]#var or Type[][]#var)
-	// vs an array return type for function (Type[] Z funcName)
-	private isArrayVariableDeclaration(): boolean {
-		// We're at Type, next is [
-		// Look for pattern: [ optionalSize ] ([]...)* # or ~ (variable decl)
-		// vs: [ optionalSize ] ([]...)* Z (function return type)
-		let lookAhead = 2; // Start after Type and [
-		if (this.tokens[this.pos + lookAhead]?.type === TokenType.NUMBER_LITERAL) {
-			lookAhead++; // Skip optional array size
-		}
-		if (this.tokens[this.pos + lookAhead]?.type === TokenType.RBRACKET) {
-			lookAhead++; // Skip ]
-			// Skip additional [] for multi-dimensional arrays
-			lookAhead = this.skipArrayBracketsLookahead(lookAhead);
-			const afterBracket = this.tokens[this.pos + lookAhead]?.type;
-			// It's a variable declaration if followed by # or ~
-			return afterBracket === TokenType.IMMUTABLE || afterBracket === TokenType.MUTABLE;
-		}
-		return false;
 	}
 
 	private isAtEnd(): boolean {

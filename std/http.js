@@ -88,23 +88,23 @@ export async function fetch(url, options) {
     res.headers.forEach((v, k) => headers[k] = v);
     return new Response(res.status, res.statusText, body, headers);
 }
-export async function parseJson(res) {
+export function parseJson(res) {
   try {
       return JSON.parse(res.body);
     } catch (e) {
       return null;
     }
 }
-export async function isOk(res) {
+export function isOk(res) {
   return res.status >= 200 && res.status < 300;
 }
-export async function encodeUrl(str) {
+export function encodeUrl(str) {
   return encodeURIComponent(str);
 }
-export async function decodeUrl(str) {
+export function decodeUrl(str) {
   return decodeURIComponent(str);
 }
-export async function buildQuery(params) {
+export function buildQuery(params) {
   return Object.entries(params)
       .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
       .join('&');

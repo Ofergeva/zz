@@ -1,0 +1,15 @@
+// Modules: every imported .zz file is compiled and type-checked, all the way down
+//   31_modules.zz -> modules/shapes.zz -> modules/units.zz
+//
+// Browser build: everything (including std) lands in one folder
+//   node dist/index.js examples/31_modules.zz --outdir build --target browser
+
+<- { Shape, perimeter } = "./modules/shapes"
+<- { Length } = "./modules/units"
+
+Length#side = Length(2.0)
+Length#total = perimeter(Shape.Square(side)).plus(perimeter(Shape.Circle(Length(1.0))))
+
+// Imported struct methods are type-checked too
+print(perimeter(Shape.Square(side)).show())
+print(total.show())

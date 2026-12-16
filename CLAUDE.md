@@ -19,6 +19,7 @@ node dist/index.js <file.zz>     # Compile .zz file to compiled/<name>.js
 node dist/index.js <file.zz> --run    # Compile and execute
 node dist/index.js <file.zz> --stdout # Output to console
 node dist/index.js <file.zz> --ast    # Debug: show tokens and AST
+node dist/index.js <file.zz> --outdir DIR [--target browser]  # Program + all modules under DIR
 node dist/index.js --repl             # Start interactive REPL
 ```
 
@@ -58,9 +59,13 @@ editors/           # Editor support
 
 1. **Lexer** → Tokens
 2. **Parser** → AST
-3. **Type Checker** → Validation
+3. **Type Checker** → Validation, plus annotations codegen relies on (method dispatch, map literals, enum equality, array concat, calls through function values)
 4. **Evaluator** → Compile-time expression evaluation
-5. **Code Generator** → JavaScript
+5. **Code Generator** → JavaScript. Sync inference: a fixed point over the generated code; a function/struct method is `async` only if its output contains `await` (or a `$js` block mentioning `Promise`/`.then(`/`fetch(`). Calls to sync callables drop `await`.
+
+`index.ts` runs this per module over the whole import graph (`ModuleGraph`): imports are compiled depth-first, type-checked, and written only when their output changes; cycles are errors. Import specifiers are computed from the real output locations (`CodeGenOptions.resolveImport`), and each module's sync exports are passed to its importers (`importedSync`).
+
+Parser notes: one type grammar (`parseType`/`scanType`) is used everywhere a type appears; `typedDeclarationKind` decides between `T#x`/`T~x` (variable) and `T Z name(` (function). All blocks (function/method/arm/if bodies) go through `parseBodyItems`, whose trailing bare expression is the block's value.
 
 ## Language Syntax Quick Reference
 
@@ -140,6 +145,8 @@ Point[][]#grid = [[Point(0, 0), Point(1, 0)], [Point(0, 1), Point(1, 1)]]
 - `?(cond) ... ;` → if
 - `:?(cond) ... ;` → else if
 - `: ... ;` → else
+- If as value: `s#x = ?(c) "a" :?(d) "b" : "c" ;` (needs an else; every branch ends with a value). Desugared to a match with guards (`MatchExpression.fromIf`)
+- One-line statements may end at the block terminator: `?(x) y = 1 ;`
 - `@(cond) ... ;` → while
 - `@(i#1..5) ... ;` → for loop (range)
 - `@(item#array) ... ;` → for-each loop
@@ -149,13 +156,26 @@ Point[][]#grid = [[Point(0, 0), Point(1, 0)], [Point(0, 1), Point(1, 1)]]
 
 - `Z funcName() ... ;` → void function
 - `i Z add(i#a i#b) a + b ;` → typed return (last expr is return value)
+- Function types: `i Z(i, i)` (returns int), `Z(s)` (void). Named functions and payload-enum constructors are values; calls through function values always `await`
+- Top-level functions are hoisted (callable before their declaration)
+- Generic inference unifies through arrays, struct/enum type args, function types and maps
 
 ### Enums
 
 ```zz
 E Color Red Green Blue ;     // Declaration
 Color#c = Color.Red          // Usage
+
+E Msg Inc SetName(s) Move(i, i) ;     // Variants with values
+E Option<T> Some(T) None ;            // Generic enum
+Msg#m = Msg.SetName("x")
+| Msg.SetName(n) => ...               // Pattern binds values; nested/literal patterns allowed
 ```
+
+- Unit variants compile to strings; payload variants to `Object.freeze({ $tag, $0, ... })` constructors in the enum object
+- `==`/`!=` on enums with payloads compile to `__zz.eq` (structural)
+- `Msg.SetName` without arguments is the constructor, typed `Msg Z(s)`
+- Missing type arguments (`Option.None`) are compatible with any `Option<T>`
 
 ### Structs
 
@@ -177,6 +197,10 @@ q.age = 26                       // Field assignment (mutable only)
 ```
 
 Generated as JavaScript classes.
+
+- Fields can be any type, including `Todo[]`, `J[]`, `Stack<i>[]`, maps, functions and generic structs
+- `obj.with(field = value)` → copy with fields replaced (`__zz.with`, keeps the class). Inside a method, bare `with(...)` copies `this`
+- Field names are rewritten to `this.field` in method bodies by regex (`replaceFieldsWithThis`); object keys that collide with field names are emitted quoted to survive it
 
 ### J Objects (JSON-like)
 
@@ -238,9 +262,23 @@ Z printHost(J#cfg)
 - Binding patterns: `| v => ...` (captures value into `v`)
 - Wildcard: `| _ => ...` (catch-all)
 - Guards: `| Point(x, y) & x > 0 && y > 0 => ...`
-- Match as expression: `i Z fn(i#n) ??(n) | 0 => 10 | _ => 0 ; ;`
-- Exhaustiveness checking for enums
-- Compiles to IIFE with if/else-if chain
+- Match as expression: `i Z fn(i#n) ??(n) | 0 => 10 | _ => 0 ; ;`, also on the right of declarations
+- Enum payload patterns: `| Msg.Move(dx, 0) => ...`, nested: `| Option.Some(Color.Red) => ...`
+- Exhaustiveness checking for enums (guarded arms and arms with refutable values don't count)
+- Compiles to an arrow IIFE with if/else-if chain (async only if an arm awaits)
+
+### Maps
+
+- `{s: i}~m = { a: 1, "b c": 2 }`, `{i: Todo}#byId = { 1: Todo(...) }`, `{s: i}~empty = {}`
+- A `{...}` literal becomes a map when the expected type is a map (`applyExpectedType`), else it's `J`
+- Methods: `get`, `has`, `set`/`del` (mutable only), `len`, `keys`, `values` → JS `Map`
+
+### Array copies
+
+- `a + b` → `a.concat(b)`; `a.with(i, v)` → native `with`; `a.without(i)` → `toSpliced(i, 1)`
+- Postfix chains work after `(...)`, array literals and casts: `(a + b).len()`
+
+Examples for these features: `examples/28_sum_types.zz`, `29_function_values.zz`, `30_updates_and_maps.zz`, `31_modules.zz` (+ `examples/modules/`).
 
 ### Generics
 
@@ -439,6 +477,7 @@ display(p)  // Works — Point implements Printable
 - No type checking on injected code
 - No trailing `;` needed — `}` terminates the block
 - ZZ-defined variables are accessible in the JS block
+- Makes the enclosing function `async` only if the code contains `await`, `Promise`, `.then(` or `fetch(`
 
 ### Compile-Time Execution
 
@@ -517,7 +556,10 @@ i#fact5 = ${factorial(5)}        // → const fact5 = 120;
 - Import paths in ZZ are relative to the source `.zz` file, not the compiled output
 - `.js` extension is optional (auto-appended by compiler)
 - **Safe import type resolution**: `<-` imports parse the imported .zz file and extract full type signatures (function params/return types, variable types, structs, enums, traits). The type checker validates calls against real types.
-- **Auto-compilation**: Safe imports auto-compile the imported .zz file to .js if missing or stale (timestamp check). 1 level only — transitive imports are not followed.
+- **Auto-compilation**: Every imported .zz module is compiled and type-checked, transitively (`ModuleGraph` in index.ts); a .js is rewritten only when its content changes. Import cycles are errors.
+- **Visible types**: structs/enums of imported modules are registered by original name even when not imported, so values crossing module boundaries typecheck. Imported structs carry their methods and trait implementations.
+- **Bare specifiers** in unsafe imports (`"lodash"`, `"node:fs"`) are left unchanged.
+- **Browser target**: `--outdir DIR --target browser` → entry-relative layout, std in `DIR/__std`, modules outside the entry folder in `DIR/_lib`, unsafe relative `.js` imports copied; Node-only std (fs, os, path, proc, server) is an error.
 - Functions exported inside raw `$js{}` blocks fall back to placeholder types (untyped)
 - **Unsafe imports** (`<-!`): No type checking — all bindings get placeholder types
 - **Unquoted prefixes**: Only `std/` and `pkg/` are valid unquoted import prefixes. Other unquoted paths produce a compile error.
@@ -578,13 +620,12 @@ print(shout("hello"))    // HELLO!!!
 - **Source resolution**: The compiler looks for `pkg/module.zz` relative to the importing source file
 - **Auto-compilation**: Package `.zz` files are automatically compiled to `.js` in `compiled/pkg/`
 - **Type safety**: Full type checking — the compiler parses each package module and extracts function signatures, struct types, etc.
-- **Stale detection**: Packages are re-compiled if the `.zz` source is newer than the existing `.js`
+- **Rewrite on change**: a package's .js is rewritten whenever its generated output differs
 
 #### Limitations
 
 - Packages are **manual** for now — you create and manage the `pkg/` directory yourself
-- **1-level resolution only** — if a package imports another package, the transitive import is not auto-resolved
-- Packages can import from `std/` and from relative quoted paths, but nested `pkg/` imports within packages are not supported
+- Packages can import from `std/`, `pkg/` (relative to the package file) and relative quoted paths
 - No package versioning or dependency resolution (yet)
 
 ### Error Handling
@@ -594,7 +635,8 @@ print(shout("hello"))    // HELLO!!!
 
 ### Synchronous Execution & Spawn
 
-- All function calls block by default (compiled as `async/await` in JS)
+- All function calls block by default. Only functions that need to await compile to `async` (see Compiler Pipeline: sync inference)
+- Spawning a sync function wraps it: `new Spawn((async () => f())())`
 - `~> func(args)` → spawns non-blocking call, returns `Spawn` struct
 - `~> func(args).onError(handlerFn)` → spawn with error handler
 - `Spawn#s = ~> func()` → capture spawn in variable

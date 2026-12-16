@@ -1,10 +1,10 @@
 import { upper } from "../../std/string.js";
-export async function greet(name) {
+export function greet(name) {
   return `Hello, ${name}!`;
 }
-export async function shout(name) {
-  return `${await upper(name)}!!!`;
+export function shout(name) {
+  return `${upper(name)}!!!`;
 }
-export async function add(a, b) {
+export function add(a, b) {
   return (a + b);
 }
