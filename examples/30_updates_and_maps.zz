@@ -50,3 +50,28 @@ print(stock.has("apples"))
 print(stock.keys())
 {i: Todo}#byId = { 1: Todo("a", false), 2: Todo("b", true) }
 print(byId.get(2).title)
+
+// Map copies: with(key, value) and without(key) leave the original alone
+{i: Todo}#added = byId.with(3, Todo("c", false))
+{i: Todo}#removed = byId.without(1)
+print(s"{byId.len()} {added.len()} {removed.len()} {removed.has(1)}")
+
+// A map inside an immutable model: counts per word, updated by copying
+S WordCount
+  {s: i}#counts
+
+  WordCount Z add(s#word)
+    i#seen = ?(counts.has(word)) counts.get(word) : 0 ;
+    with(counts = counts.with(word, seen + 1))
+  ;
+;
+WordCount#wc = WordCount({}).add("zz").add("js").add("zz")
+print(s"zz={wc.counts.get("zz")} js={wc.counts.get("js")}")
+
+// Array indexes must be in range: out of range is an error, not a silent no-op
+i[]#three = [1, 2, 3]
+?
+  print(three.without(5))
+:(e)
+  print(e.message)
+;

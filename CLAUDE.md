@@ -274,10 +274,13 @@ Z printHost(J#cfg)
 - `{s: i}~m = { a: 1, "b c": 2 }`, `{i: Todo}#byId = { 1: Todo(...) }`, `{s: i}~empty = {}`
 - A `{...}` literal becomes a map when the expected type is a map (`applyExpectedType`), else it's `J`
 - Methods: `get`, `has`, `set`/`del` (mutable only), `len`, `keys`, `values` → JS `Map`
+- Copies: `m.with(k, v)` → `new Map(m).set(k, v)`; `m.without(k)` → `__zz.mapWithout` (missing key is not an error)
+- Struct constructor arguments get the field's expected type, so `Model({ a: 1 })` builds a map for a map field
 
 ### Array copies
 
-- `a + b` → `a.concat(b)`; `a.with(i, v)` → native `with`; `a.without(i)` → `toSpliced(i, 1)`
+- `a + b` → `a.concat(b)`; `a.with(i, v)` → `__zz.arrWith`; `a.without(i)` → `__zz.arrWithout`
+- Both throw a RangeError unless `0 <= i < len` (JS's own `with`/`toSpliced` count negative indexes from the end, and `toSpliced` ignores out-of-range ones)
 - Postfix chains work after `(...)`, array literals and casts: `(a + b).len()`
 
 Examples for these features: `examples/28_sum_types.zz`, `29_function_values.zz`, `30_updates_and_maps.zz`, `31_modules.zz` (+ `examples/modules/`).

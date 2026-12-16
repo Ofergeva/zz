@@ -939,9 +939,16 @@ ${methods}
 			case "map-values":
 				return `[...${object}.values()]`;
 			case "arr-with":
-				return `${object}.with(${args})`;
+				this.helpers.add("arrWith");
+				return `__zz.arrWith(${object}, ${argList[0]}, ${argList[1]})`;
 			case "arr-without":
-				return `${object}.toSpliced(${argList[0]}, 1)`;
+				this.helpers.add("arrWithout");
+				return `__zz.arrWithout(${object}, ${argList[0]})`;
+			case "map-with":
+				return `new Map(${object}).set(${argList[0]}, ${argList[1]})`;
+			case "map-without":
+				this.helpers.add("mapWithout");
+				return `__zz.mapWithout(${object}, ${argList[0]})`;
 			case "j-has":
 				return `(${args} in ${object})`;
 			case "j-get":
@@ -982,6 +989,22 @@ ${methods}
 			// Copy of a struct instance with some fields replaced (keeps its class)
 			with: `with(o, changes) {
     return Object.assign(Object.create(Object.getPrototypeOf(o)), o, changes);
+  }`,
+			// Array copies with one element replaced / removed. Unlike JS's with() and toSpliced(),
+			// an index outside 0..len-1 is an error in both (no counting from the end)
+			arrWith: `arrWith(a, i, v) {
+    if (!(i >= 0 && i < a.length)) throw new RangeError(\`with(\${i}, ...): index out of range for an array of length \${a.length}\`);
+    return a.with(i, v);
+  }`,
+			arrWithout: `arrWithout(a, i) {
+    if (!(i >= 0 && i < a.length)) throw new RangeError(\`without(\${i}): index out of range for an array of length \${a.length}\`);
+    return a.toSpliced(i, 1);
+  }`,
+			// Map copy without a key (a missing key is fine: like del, nothing to remove)
+			mapWithout: `mapWithout(m, k) {
+    const copy = new Map(m);
+    copy.delete(k);
+    return copy;
   }`,
 		};
 		const body = [...this.helpers].map((h) => "  " + defs[h]).join(",\n");

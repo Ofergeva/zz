@@ -69,6 +69,9 @@ i[]#d = a.without(1)        // remove one element: [1, 3]
 i#n = (a + b).len()         // methods chain after (...) too
 ```
 
+The index of `.with(i, v)` and `.without(i)` must be in `0..len-1`; anything else (including
+a negative index) is a runtime error: `with(3, ...): index out of range for an array of length 3`.
+
 ### Multi-dimensional Arrays
 
 ```
@@ -547,7 +550,13 @@ stock.has("apples")          // false
 stock.len()                  // 2
 stock.keys()                 // s[]
 stock.values()               // i[]
+
+{s: i}#more = stock.with("pears", 4)   // copy with a key added or replaced (# maps too)
+{s: i}#less = stock.without("kiwis")   // copy without a key (a missing key is fine)
 ```
+
+`with`/`without` never change the original, so they're how a map in an immutable model
+(`Model#m`, an Elm-style `update`) gets updated: `m.with(counts = m.counts.with(k, 1))`.
 
 ## Pattern Matching
 

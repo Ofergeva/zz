@@ -82,7 +82,7 @@ Every variable must be declared with its type. Typos become compile errors, not 
 - **Traits** - Compile-time contracts for polymorphism without inheritance
 - **Sum types** - Enum variants with values (`E Option<T> Some(T) None ;`), exhaustive matching
 - **Function values** - Named functions as typed values (`i Z(i)`), no closures
-- **Immutable updates** - `model.with(count = 1)`, `a + b`, `.with(i, v)`, `.without(i)`; if/match as values
+- **Immutable updates** - `model.with(count = 1)`, `a + b`, `.with(i, v)`, `.without(i)` on arrays and `.with(k, v)`, `.without(k)` on maps; if/match as values
 - **Typed maps** - `{s: i}` compiled to a JS `Map`
 - **Module graph** - Imports are compiled and type-checked transitively; `--target browser` builds a self-contained folder
 - Immutable by default with explicit mutability
@@ -1056,7 +1056,7 @@ S Model
 Model#m = Model([Todo("a", false)])
 Model#m2 = m.with(todos = m.todos + [Todo("b", false)])      // a + b: concatenation
 Model#m3 = m2.with(todos = m2.todos.with(0, m2.todos[0].toggled()))
-i[]#rest = [1, 2, 3].without(0)                               // [2, 3]
+i[]#rest = [1, 2, 3].without(0)                               // [2, 3]; index must be 0..len-1
 i#count = (m.todos + m2.todos).len()                          // methods chain after (...)
 
 s#size = ?(n > 5) "big" : "small" ;        // an if with an else is a value
@@ -1083,7 +1083,13 @@ print(b.columns[0].items[1])   // 2
 {s: i}~stock = { apples: 3, "green pears": 2 }
 stock.set("kiwis", 10)        // set/del: mutable maps only
 print(stock.get("kiwis"))     // also: has, del, len, keys, values
+
+{s: i}#more = stock.with("pears", 4)   // copies: work on # maps, never change the original
+{s: i}#less = stock.without("kiwis")
 ```
+
+Array `.with(i, v)` and `.without(i)` need an index in `0..len-1`; out of range (or negative)
+is a runtime error naming the index and the length.
 
 ### Sync Functions
 

@@ -1236,7 +1236,7 @@ export class TypeChecker {
             }
         }
     }
-    static MAP_METHODS = { get: 1, has: 1, set: 2, del: 1, len: 0, keys: 0, values: 0 };
+    static MAP_METHODS = { get: 1, has: 1, set: 2, del: 1, len: 0, keys: 0, values: 0, with: 2, without: 1 };
     checkMapMethod(expr, mapType, line) {
         const arity = TypeChecker.MAP_METHODS[expr.method];
         if (arity === undefined) {
@@ -1262,7 +1262,7 @@ export class TypeChecker {
                 this.pushError(`Map key should be ${this.typeToString(mapType.keyType)}, got ${this.typeToString(keyType)}`, line);
             }
         }
-        if (expr.method === "set") {
+        if (expr.method === "set" || expr.method === "with") {
             this.applyExpectedType(expr.arguments[1], mapType.valueType, line);
             this.checkExpression(expr.arguments[1], line);
             const valueType = this.inferExpressionType(expr.arguments[1]);
@@ -1349,7 +1349,7 @@ export class TypeChecker {
             return "ufcs";
         }
         if (isMapType(objectType)) {
-            if (["has", "get", "set", "len", "del", "keys", "values"].includes(m))
+            if (["has", "get", "set", "len", "del", "keys", "values", "with", "without"].includes(m))
                 return "map-" + m;
             return "ufcs";
         }
@@ -2234,6 +2234,7 @@ export class TypeChecker {
             }
             const field = structInfo.fields[i];
             providedFields.set(field.name, positionalArgs[i].value);
+            this.applyExpectedType(positionalArgs[i].value, field.dataType, line); // Model({ a: 1 }) with a map field
             this.checkExpression(positionalArgs[i].value, line);
             // Type check (substitute type params if generic)
             const expectedType = bindings.size > 0 ? this.substituteTypeParams(field.dataType, bindings) : field.dataType;
@@ -2673,6 +2674,9 @@ export class TypeChecker {
                             return { kind: "array", elementType: objectType.valueType };
                         case "set":
                             return null;
+                        case "with":
+                        case "without":
+                            return objectType;
                     }
                 }
                 // Array methods
